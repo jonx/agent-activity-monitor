@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+- A turn that ends on an error no longer spins forever: Claude Code's
+  `StopFailure` hook is registered, and a failed Codex turn is read from its
+  rollout file (Codex has no such hook). The session shows `stopped: <error>`.
+- The agents' own state corrects lost hook events: Claude Code's
+  `~/.claude/sessions/<pid>.json` (`busy` / `waiting` / `idle`, `waitingFor`)
+  and the last turn of each Codex rollout. A turn the agent reports as over
+  is closed; a session the agent reports as waiting shows "needs you".
+- Claude Code: `PermissionRequest` is registered. A prompt is answered when the
+  agent that asked moves on; calls from other sub-agents no longer clear it.
+- Background calls are closed when Claude Code's `Stop` no longer lists them in
+  `background_tasks`, instead of only when their process disappears.
+- Sessions with no hook events (started before the hooks were installed, Codex
+  hooks not trusted) are listed from the agents' own files.
+- Codex: thread name, model, tokens and git branch from `state_N.sqlite`;
+  sub-agents named by their nickname ("Laplace (explorer)").
+- Fixed: the effort showed as `[object Object]` in the tooltip.
+- Lighter refresh: one scan at a time, hook bursts coalesced, session files
+  re-read only when they change, `session_index.jsonl` read incrementally.
+  The hook drops empty fields from each log line.
 - Codex: `PermissionRequest` and `Interrupt` hooks are registered. A session
   waiting for your approval shows as "needs you"; an interrupted turn goes
   back to idle.

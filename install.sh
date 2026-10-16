@@ -9,7 +9,7 @@ NOTE="  # Agent Activity Monitor: records this event for the VS Code activity vi
 chmod +x "$HOOK"
 command -v jq >/dev/null || { echo "jq is required (brew install jq)"; exit 1; }
 
-EVENTS="PreToolUse PostToolUse PostToolUseFailure PermissionDenied Notification PreCompact PostCompact SubagentStart SubagentStop SessionStart SessionEnd UserPromptSubmit Stop"
+EVENTS="PreToolUse PostToolUse PostToolUseFailure PermissionRequest PermissionDenied Notification PreCompact PostCompact SubagentStart SubagentStop SessionStart SessionEnd UserPromptSubmit Stop StopFailure"
 
 # --- Claude Code: ~/.claude/settings.json ---------------------------------
 CLAUDE="$HOME/.claude/settings.json"
@@ -30,13 +30,13 @@ if [ -d "$HOME/.codex" ]; then
   CODEX="$HOME/.codex/hooks.json"
   [ -f "$CODEX" ] || echo '{}' > "$CODEX"
   cp "$CODEX" "$CODEX.bak"
-  # Codex has no PostToolUseFailure / PermissionDenied / Notification; it has PermissionRequest and Interrupt instead.
+  # Codex has no PostToolUseFailure / PermissionDenied / Notification / StopFailure; it has Interrupt instead.
   # Our entries are rewritten on each run (Codex asks to trust a hook again whenever its definition changes).
-  jq --arg hook "$HOOK" --arg events "$EVENTS PermissionRequest Interrupt" --arg note "$NOTE" '
+  jq --arg hook "$HOOK" --arg events "$EVENTS Interrupt" --arg note "$NOTE" '
     def entry($ev): {hooks: [{type: "command", command: ($hook + " " + $ev + " codex" + $note), async: ($ev != "SessionEnd"),
       timeout: (if $ev == "SessionEnd" or $ev == "Interrupt" then 3 else 10 end)}]};
     def ours: any(.hooks[]?; .command | tostring | test("log-event\\.sh "));
-    reduce ($events | split(" ") | map(select(. != "PostToolUseFailure" and . != "PermissionDenied" and . != "Notification")))[] as $ev (.;
+    reduce ($events | split(" ") | map(select(IN("PostToolUseFailure", "PermissionDenied", "Notification", "StopFailure") | not)))[] as $ev (.;
       .hooks[$ev] = ((.hooks[$ev] // []) | map(select(ours | not))) + [entry($ev)])
   ' "$CODEX" > "$tmp" && mv "$tmp" "$CODEX"
   echo "Codex hooks: $CODEX (they stay inactive until you trust them: run /hooks in the Codex TUI)"

@@ -44,7 +44,10 @@ jq -c \
     agent_type: .agent_type,
     background: (.tool_input.run_in_background // false),
     permission_mode: .permission_mode,
-    effort: .effort,
+    turn_id: .turn_id,
+    # Codex: its rollout file, where the extension reads how each turn ended.
+    transcript: (if $kind == "codex" and ($ev == "SessionStart" or $ev == "UserPromptSubmit") then .transcript_path else null end),
+    effort: (.effort | if type == "object" then .level else . end),
     duration_ms: .duration_ms,
     interrupted: (.is_interrupt // null),
     notification: (if $ev == "Notification" then (.notification_type // .type // "notification") else null end),
@@ -61,8 +64,13 @@ jq -c \
       elif .message != null then (.message | clip)
       elif .agent_type != null then (.agent_type | clip)
       else "" end),
-    error: (if $ev == "PermissionDenied" then "permission denied" elif $ev == "PostToolUseFailure" then (.error // .tool_response // "failed" | tostring | .[-400:]) else null end)
-  }' >> "$LOG" 2>/dev/null
+    error: (if $ev == "PermissionDenied" then "permission denied"
+      elif $ev == "PostToolUseFailure" then (.error // .tool_response // "failed" | tostring | .[-400:])
+      elif $ev == "StopFailure" then ((.error // "error" | tostring) + (if .error_details then ": " + (.error_details | tostring) else "" end) | .[0:400])
+      else null end),
+    # Stop (Claude Code): background work still in flight when the turn ended.
+    background_tasks: (if .background_tasks then [.background_tasks[] | {id, type, status, description: (.description // "" | .[0:240]), command: (.command // null | if . then .[0:600] else . end)}] else null end)
+  } | with_entries(select(.value != null))' >> "$LOG" 2>/dev/null
 # Claude Code lists compaction hooks in its "Compacted" summary; ask it not to show ours.
 case "$EVENT" in PreCompact|PostCompact) printf '{"suppressOutput":true}\n' ;; esac
 exit 0

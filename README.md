@@ -19,6 +19,8 @@ fires on its own, and from the process table.
   the deepest program running.
 - **Needs you**: a session blocked on a permission prompt or a question turns
   orange and jumps to the top; the status bar says so. Click a session to open it.
+- **Stopped on an error**: a turn that ended on a rate limit, an authentication
+  error or a refused request says so, instead of spinning forever.
 - **Sub-agents** named by the task they were given, with their own calls nested.
 - **Recent calls** per session, with duration, exit code and error tail on
   failure, `bg` and `agent` tags. Click to open the file or copy the command.
@@ -33,15 +35,33 @@ fires on its own, and from the process table.
 
 1. `hooks/log-event.sh` is registered in `~/.claude/settings.json` (and
    `~/.codex/hooks.json`, same protocol) for PreToolUse, PostToolUse,
-   PostToolUseFailure, PermissionDenied, Notification, PreCompact, PostCompact,
-   SubagentStart/Stop, SessionStart/End, UserPromptSubmit and Stop. Each event appends one JSON line to
+   PostToolUseFailure, PermissionRequest, PermissionDenied, Notification,
+   PreCompact, PostCompact, SubagentStart/Stop, SessionStart/End,
+   UserPromptSubmit, Stop and StopFailure. Each event appends one JSON line to
    `~/.agent-activity/events.jsonl`. Hooks run async, so the agent is not
    slowed down.
 2. The extension tails that file and scans `ps` every two seconds for
    descendants of every agent process. Background calls are matched to their
-   process by command text.
-3. A text mirror of the view is written to `~/.agent-activity/tree.txt`, so an
+   process by command text, and closed when Claude Code's `Stop` event no
+   longer lists them as in flight.
+3. It also reads what the agents write about themselves, read-only, to correct
+   what a lost or missing hook event got wrong:
+   - Claude Code: `~/.claude/sessions/<pid>.json` (the files `claude agents
+     --json` reads): session name, `busy` / `waiting` / `idle` and what it
+     waits for.
+   - Codex: `~/.codex/state_N.sqlite` (thread name, model, tokens, git branch,
+     sub-agent nicknames), `session_index.jsonl` (renames) and the tail of each
+     thread's rollout file (how its last turn ended, with the error if it
+     failed). SQLite is read with VS Code's built-in `node:sqlite`; without it
+     these details are simply missing.
+
+   A session that never sent a hook event (started before the hooks were
+   installed, Codex hooks not trusted yet) is listed from these files too.
+4. A text mirror of the view is written to `~/.agent-activity/tree.txt`, so an
    agent (or `tail -f`) can read what you see.
+
+None of these files is a documented format: each read is guarded, and a format
+change costs detail, not the view.
 
 Plain JavaScript, no dependencies, no build step.
 
@@ -76,11 +96,11 @@ code --install-extension ../agent-activity-monitor.vsix
 Do not combine the symlink and the VSIX: remove the symlink first.
 
 Codex (0.154+) does not run a hook until you have trusted it, and the VS Code
-extension never asks: until then only Codex processes are visible, not its
-sessions or tool calls. Start the Codex TUI once, run `/hooks` and trust the
+extension never asks: until then a Codex session only shows up while a turn is
+in progress (from its own files), without its tool calls. Start the Codex TUI once, run `/hooks` and trust the
 entries; repeat after an `install.sh` run that changes them. On Codex the
-installer also registers `PermissionRequest` (a session waiting for your
-approval shows as "needs you") and `Interrupt`.
+installer also registers `Interrupt`; `PostToolUseFailure`, `PermissionDenied`,
+`Notification` and `StopFailure` do not exist there.
 
 ## Command line
 
@@ -103,8 +123,8 @@ tail -f ~/.agent-activity/events.jsonl | jq -r '"\(.ts) \(.event) \(.tool // "")
 
 | Agent | Tested with | Notes |
 |---|---|---|
-| Claude Code | CLI 2.1.195, VS Code extension 2.1.284 and 2.1.289 | all hook events listed above |
-| Codex | 0.155 and 0.160, as bundled in the ChatGPT VS Code extension (26.917, 26.930) | hooks must be trusted first; no `PostToolUseFailure`, `PermissionDenied` or `Notification` events, so failed and refused calls are not marked |
+| Claude Code | CLI 2.1.195, VS Code extension 2.1.284, 2.1.289 and 2.1.301 | all hook events listed above; `StopFailure` and `background_tasks` checked against 2.1.301 |
+| Codex | 0.155 and 0.160, as bundled in the ChatGPT VS Code extension (26.917, 26.930, 26.1007) | hooks must be trusted first; no `PostToolUseFailure`, `PermissionDenied` or `Notification` events, so failed and refused calls are not marked; a failed turn is read from the rollout file |
 
 Other versions may work: the hooks only rely on the documented hook input
 fields. Codex before 0.154 has no hook trust step and has not been tested.

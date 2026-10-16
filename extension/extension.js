@@ -25,35 +25,95 @@ function logPath() {
 // ---------------------------------------------------------------------------
 // Event log state (from hooks)
 // ---------------------------------------------------------------------------
+function blankSession(id, kind) {
+  return { id, kind: kind || 'claude', cwd: '', agentPid: null, running: new Map(), agents: new Map(), recent: [], lastTs: 0, ended: false, idle: true,
+    attention: null, failure: null, compacting: false, turnStart: 0, turnCalls: 0, turnId: null, transcript: null, permissionMode: null, effort: null };
+}
+function hasForeground(s) {
+  for (const r of s.running.values()) if (!r.bg) return true;
+  return false;
+}
+
+// New complete lines of an append-only file since the last call. A line still being written is left for next
+// time, cut at a byte boundary so a multi-byte character is never split. On truncation, start over (cursor.reset).
+function readAppended(file, cursor) {
+  let st;
+  try { st = fs.statSync(file); } catch { return []; }
+  cursor.reset = st.size < cursor.offset;
+  if (cursor.reset) cursor.offset = 0;
+  if (st.size === cursor.offset) return [];
+  const fd = fs.openSync(file, 'r');
+  try {
+    const len = st.size - cursor.offset;
+    const buf = Buffer.alloc(len);
+    fs.readSync(fd, buf, 0, len, cursor.offset);
+    const nl = buf.lastIndexOf(0x0a);
+    if (nl < 0) return [];
+    cursor.offset += nl + 1;
+    return buf.subarray(0, nl).toString('utf8').split('\n').filter((l) => l.trim());
+  } finally { fs.closeSync(fd); }
+}
+
+// Does a task from Claude Code's Stop `background_tasks` stand for this background call?
+function sameTask(task, call) {
+  if (task.description && call.summary && task.description === call.summary) return true;
+  if (!task.command || !call.command) return false;
+  const a = normCmd(task.command.replace(/…\s*\[\+\d+ chars\]$/, ''));
+  const b = normCmd(call.command);
+  const n = Math.min(a.length, b.length, 500); // both sides may be clipped
+  return n > 0 && a.slice(0, n) === b.slice(0, n) && (a.length === b.length || n >= 80);
+}
+
 class EventState {
   constructor() {
     this.sessions = new Map(); // session id -> session
-    this.offset = 0;
-    this.remainder = '';
+    this.cursor = { offset: 0 };
   }
 
   session(id, ev) {
     let s = this.sessions.get(id);
     if (!s) {
-      s = { id, kind: ev.kind || 'claude', cwd: ev.cwd || '', agentPid: ev.agent_pid || ev.claude_pid || null, running: new Map(), agents: new Map(), recent: [], lastTs: 0, ended: false, idle: true,
-        attention: null, compacting: false, turnStart: 0, turnCalls: 0, permissionMode: null, effort: null };
+      s = blankSession(id, ev.kind);
       this.sessions.set(id, s);
     }
     if (ev.cwd) s.cwd = ev.cwd;
     const pid = ev.agent_pid || ev.claude_pid; // claude_pid: logs written before 0.1.2
     if (pid) s.agentPid = pid;
     if (ev.permission_mode) s.permissionMode = ev.permission_mode;
-    if (ev.effort) s.effort = ev.effort;
+    if (ev.transcript) s.transcript = ev.transcript;
+    if (ev.effort) s.effort = typeof ev.effort === 'object' ? ev.effort.level : ev.effort; // older logs: {level}
     const t = Date.parse(ev.ts || '') || Date.now();
     if (t > s.lastTs) s.lastTs = t;
     return s;
+  }
+
+  pushRecent(s, r) {
+    s.recent.unshift(r);
+    const max = cfg().get('recentCount', 8);
+    if (s.recent.length > max) s.recent.length = max;
+  }
+
+  // The turn is over: foreground calls are all finished; background ones live on as processes.
+  finishTurn(s) {
+    s.idle = true;
+    s.compacting = false;
+    if (s.attention && s.attention.level !== 'idle') s.attention = null;
+    for (const [k, r] of s.running) if (!r.bg) s.running.delete(k);
+  }
+
+  // A question or permission prompt is answered once the agent that asked moves on.
+  // Without an agent context (Notification), any call but the sub-agent wait answers it, as before.
+  answered(s, ev) {
+    const a = s.attention;
+    if (!a || a.level !== 'blocked' || a.source === 'status') return false;
+    if (!a.ctx) return ev.tool !== 'Agent';
+    return (ev.agent_id || null) === a.ctx.agentId && ev.tool !== 'Agent';
   }
 
   apply(ev) {
     if (!ev || !ev.session) return;
     const s = this.session(ev.session, ev);
     const t = Date.parse(ev.ts || '') || Date.now();
-    const recentMax = cfg().get('recentCount', 8);
     switch (ev.event) {
       case 'SessionStart':
         s.ended = false;
@@ -62,8 +122,10 @@ class EventState {
         s.ended = false;
         s.idle = false;
         s.attention = null;
+        s.failure = null;
         s.turnStart = t;
         s.turnCalls = 0;
+        s.turnId = ev.turn_id || null; // Codex: matched against the turns of its rollout file
         // Prompts injected by the harness (background task notifications, system tags) are not the user's words.
         if (ev.summary && !/^\s*</.test(ev.summary)) s.title = ev.summary.replace(/\s+/g, ' ').trim();
         break;
@@ -74,12 +136,18 @@ class EventState {
         s.agents.clear();
         break;
       case 'Stop':
+      case 'StopFailure': // Claude Code: the turn ended on an API error (rate limit, authentication...) instead of Stop
       case 'Interrupt': // Codex: the user interrupted the turn
-        s.idle = true;
-        s.compacting = false;
-        if (s.attention && s.attention.level !== 'idle') s.attention = null;
-        // Foreground calls are all finished when the turn stops; background ones live on as processes.
-        for (const [k, r] of s.running) if (!r.bg) s.running.delete(k);
+        this.finishTurn(s);
+        if (ev.event === 'StopFailure') s.failure = { msg: ev.error || 'API error', t };
+        // Claude Code lists the background work still in flight: a background call missing from it has finished.
+        if (Array.isArray(ev.background_tasks)) {
+          for (const [k, r] of s.running) {
+            if (!r.bg || t - r.launched < 4000 || ev.background_tasks.some((b) => sameTask(b, r))) continue;
+            s.running.delete(k);
+            this.pushRecent(s, { ...r, end: t, ok: true });
+          }
+        }
         break;
       case 'PreCompact':
         s.compacting = true;
@@ -88,25 +156,29 @@ class EventState {
         s.compacting = false;
         break;
       case 'PermissionRequest':
-        // Codex: fires just before the approval prompt. Answered once the call finishes or the next one starts.
-        s.attention = { level: 'blocked', msg: `permission: ${ev.summary || ev.tool || 'tool call'}`, t, permission: true };
+        // Fires just before the approval prompt. Answered once the agent that asked makes its next call.
+        s.attention = { level: 'blocked', msg: `permission: ${ev.summary || ev.tool || 'tool call'}`, t, ctx: { agentId: ev.agent_id || null } };
         break;
       case 'Notification': {
-        // permission_prompt / elicitation_dialog: the agent is blocked on you. idle_prompt: it finished and waits.
+        // permission_prompt / elicitation_dialog / agent_needs_input: the agent is blocked on you. idle_prompt: it finished and waits.
         const kind = ev.notification || '';
-        if (/permission|elicit|question|input/.test(kind)) s.attention = { level: 'blocked', msg: ev.summary || kind, t };
-        else if (/idle/.test(kind)) s.attention = { level: 'idle', msg: ev.summary || 'waiting for your input', t };
+        if (/permission|elicit|question|input/.test(kind)) {
+          // Keep the PermissionRequest that came first: it knows which agent asked.
+          if (!(s.attention && s.attention.level === 'blocked' && s.attention.ctx)) s.attention = { level: 'blocked', msg: ev.summary || kind, t };
+        } else if (/idle/.test(kind)) s.attention = { level: 'idle', msg: ev.summary || 'waiting for your input', t };
         break;
       }
       case 'PreToolUse': {
         s.idle = false;
         s.ended = false;
         s.compacting = false;
+        s.failure = null;
         s.turnCalls += 1;
-        if (s.attention && (s.attention.level === 'idle' || s.attention.permission)) s.attention = null;
+        if (ev.turn_id) s.turnId = ev.turn_id;
+        if (s.attention && (s.attention.level === 'idle' || (s.attention.ctx && this.answered(s, ev)))) s.attention = null;
         const key = ev.tool_use_id || `${ev.tool}-${t}`;
         s.running.set(key, { ...ev, start: t, key });
-        if (ev.tool === 'AskUserQuestion') s.attention = { level: 'blocked', msg: 'asks you a question', t };
+        if (ev.tool === 'AskUserQuestion') s.attention = { level: 'blocked', msg: 'asks you a question', t, ctx: { agentId: ev.agent_id || null } };
         break;
       }
       case 'PostToolUse':
@@ -119,7 +191,7 @@ class EventState {
           for (const [k, r] of s.running) if (r.tool === ev.tool) { key = k; break; }
         }
         const started = key ? s.running.get(key) : null;
-        if (s.attention && s.attention.level === 'blocked' && (!started || started.tool !== 'Agent')) s.attention = null;
+        if (this.answered(s, { ...ev, tool: started ? started.tool : ev.tool })) s.attention = null;
         const bg = !!(ev.background || (started && started.background));
         if (bg && started && ev.event === 'PostToolUse' && ev.tool === 'Agent' && !started.agentId) {
           // Background Agent call: its sub-agent starts after this; keep the description for pairing.
@@ -134,10 +206,9 @@ class EventState {
         }
         if (key) s.running.delete(key);
         const dur = ev.duration_ms != null ? ev.duration_ms : (started ? t - started.start : 0);
-        s.recent.unshift({ ...ev, start: t - dur, end: t, ok: ev.event === 'PostToolUse', denied: ev.event === 'PermissionDenied',
+        this.pushRecent(s, { ...ev, start: t - dur, end: t, ok: ev.event === 'PostToolUse', denied: ev.event === 'PermissionDenied',
           summary: ev.summary || (started && started.summary) || '', command: ev.command || (started && started.command) || null,
           background: bg, agent_id: ev.agent_id || (started && started.agent_id) || null });
-        if (s.recent.length > recentMax) s.recent.length = recentMax;
         break;
       }
       case 'SubagentStart': {
@@ -177,54 +248,64 @@ class EventState {
         const p = matchProcess(r, live, claimed);
         if (p) { r.pid = p.pid; claimed.add(p.pid); continue; }
         s.running.delete(k);
-        s.recent.unshift({ ...r, end: now, ok: true });
-        if (s.recent.length > cfg().get('recentCount', 8)) s.recent.length = cfg().get('recentCount', 8);
+        this.pushRecent(s, { ...r, end: now, ok: true });
       }
     }
+  }
+
+  // What the agents say about themselves (see AgentMeta) corrects what lost or missing hook events got wrong:
+  // a turn that ended without Stop, a prompt that was answered elsewhere.
+  reconcileState(meta) {
+    for (const s of this.sessions.values()) {
+      const m = meta.get(s.id);
+      if (!m || s.ended) continue;
+      if (m.kind === 'claude') this.reconcileClaude(s, m);
+      else if (m.turn) this.reconcileCodex(s, m.turn);
+    }
+  }
+
+  // Claude Code: status busy | waiting | idle, and what it waits for, from ~/.claude/sessions/<pid>.json.
+  reconcileClaude(s, m) {
+    const at = m.statusUpdatedAt || 0;
+    if (m.status === 'waiting') {
+      if (!(s.attention && s.attention.level === 'blocked')) s.attention = { level: 'blocked', msg: m.waitingFor || 'waiting for you', t: at, source: 'status' };
+    } else if (s.attention && s.attention.source === 'status') s.attention = null;
+    // Idle since after our last event (ts has one-second resolution): whatever we think still runs in the foreground is over.
+    const stale = !s.idle || s.compacting || hasForeground(s) || (s.attention && s.attention.level === 'blocked');
+    if (m.status === 'idle' && at > s.lastTs + 2000 && stale) this.finishTurn(s);
+  }
+
+  // Codex: how its last turn ended, from the rollout file. Codex has no StopFailure; a failed turn only shows there.
+  reconcileCodex(s, turn) {
+    if (turn.status === 'inProgress') return;
+    // Not our turn (an older one): the rollout has not caught up with the prompt yet.
+    if (s.turnId ? turn.id !== s.turnId : turn.at < s.turnStart) return;
+    if (turn.status === 'failed' && !s.failure) s.failure = { msg: turn.error || 'turn failed', t: turn.at };
+    if (!s.idle || s.compacting || hasForeground(s) || (s.attention && s.attention.level === 'blocked')) this.finishTurn(s);
   }
 
   // Read only what was appended since last time. On truncation, start over.
   readNew() {
-    const file = logPath();
-    let st;
-    try { st = fs.statSync(file); } catch { return false; }
-    if (st.size < this.offset) { this.reset(); }
-    if (st.size === this.offset) return false;
-    const fd = fs.openSync(file, 'r');
-    try {
-      const len = st.size - this.offset;
-      const buf = Buffer.alloc(len);
-      fs.readSync(fd, buf, 0, len, this.offset);
-      this.offset = st.size;
-      const text = this.remainder + buf.toString('utf8');
-      const lines = text.split('\n');
-      this.remainder = lines.pop() || '';
-      for (const line of lines) {
-        if (!line.trim()) continue;
-        try { this.apply(JSON.parse(line)); } catch { /* skip malformed line */ }
-      }
-    } finally { fs.closeSync(fd); }
-    return true;
+    const lines = readAppended(logPath(), this.cursor);
+    if (this.cursor.reset) this.sessions.clear();
+    for (const line of lines) {
+      try { this.apply(JSON.parse(line)); } catch { /* skip malformed line */ }
+    }
+    return lines.length > 0;
   }
 
-  // First load: only the tail, so a big log does not freeze the extension.
+  // First load: only the tail, so a big log does not freeze the extension. The first line may be partial; it is skipped.
   loadInitial() {
-    const file = logPath();
     let st;
-    try { st = fs.statSync(file); } catch { return; }
+    try { st = fs.statSync(logPath()); } catch { return; }
     const MAX = 2 * 1024 * 1024;
-    this.offset = st.size > MAX ? st.size - MAX : 0;
-    this.remainder = '';
+    this.cursor = { offset: st.size > MAX ? st.size - MAX : 0 };
     this.readNew();
-    if (st.size > MAX) {
-      // The first line may be partial; sessions built from it are still fine.
-    }
   }
 
   reset() {
     this.sessions.clear();
-    this.offset = 0;
-    this.remainder = '';
+    this.cursor = { offset: 0 };
   }
 }
 
@@ -459,7 +540,8 @@ class Provider {
     this.events = events;
     this.procs = { roots: [], byPid: new Map(), available: true };
     this.hidden = new Set(); // session ids hidden by the user (until the extension restarts)
-    this.meta = new Map(); // session id -> {name, status} from ~/.claude/sessions/*.json
+    this.meta = new Map(); // session id -> what the agent says about it (AgentMeta)
+    this.adopted = []; // live sessions with no hook events (adoptSessions)
     this.mediaDir = null; // set by activate(); custom SVG icons live there
     this.paused = new Set(); // pids we sent SIGSTOP to
     this._em = new vscode.EventEmitter();
@@ -472,7 +554,7 @@ class Provider {
     const stale = cfg().get('staleMinutes', 15) * 60 * 1000;
     const now = Date.now();
     const out = [];
-    for (const s of this.events.sessions.values()) {
+    for (const s of [...this.events.sessions.values(), ...this.adopted]) {
       if (this.hidden.has(s.id)) continue;
       const known = this.procs.available && s.agentPid;
       const alive = known ? this.procs.byPid.has(s.agentPid) : !s.ended; // no process table: trust the events
@@ -583,6 +665,7 @@ class Provider {
     const now = Date.now();
     let state, icon, color;
     if (s.attention && s.attention.level === 'blocked') { state = `needs you: ${s.attention.msg}`; icon = 'bell'; color = COLOR.attention(); }
+    else if (s.failure && s.idle && !s.ended) { state = `stopped: ${middleEllipsis(s.failure.msg, 60)}`; icon = 'error'; color = COLOR.error(); }
     else if (s.ended) { state = 'ended'; icon = 'circle-outline'; color = COLOR.idle(); }
     else if (!s.alive) { state = 'no process'; icon = 'circle-outline'; color = COLOR.idle(); }
     else if (s.compacting) { state = 'compacting context'; icon = 'compact'; color = agentColor(s.kind); }
@@ -592,9 +675,12 @@ class Provider {
     const turn = !s.idle && !s.ended && s.turnStart ? ` · turn ${ago(now - s.turnStart)} · ${s.turnCalls} calls` : '';
     const last = s.recent[0];
     const lastHint = last && !s.ended && !turn ? ` · ${last.tool} ${ago(now - last.end)} ago` : '';
-    const tip = [s.cwd, s.kind === 'codex' && s.title ? `last prompt: ${middleEllipsis(s.title, 200)}` : '', `session ${s.id}`, `${s.kind} pid ${s.agentPid || '?'}`, meta && meta.name ? `name ${meta.name}` : '',
-      s.permissionMode ? `permissions ${s.permissionMode}` : '', s.effort ? `effort ${s.effort}` : '',
-      s.attention ? `\n${s.attention.msg}` : ''].filter(Boolean).join('\n');
+    const m = meta || {};
+    const tip = [s.cwd, s.kind === 'codex' && s.title ? `last prompt: ${middleEllipsis(s.title, 200)}` : '', `session ${s.id}`, `${s.kind} pid ${s.agentPid || '?'}`, m.name ? `name ${m.name}` : '',
+      m.model ? `model ${m.model}` : '', m.tokens ? `tokens ${m.tokens.toLocaleString()}` : '', m.branch ? `branch ${m.branch}` : '',
+      s.permissionMode ? `permissions ${s.permissionMode}` : '', s.effort || m.effort ? `effort ${s.effort || m.effort}` : '',
+      s.adopted ? 'no hook events: state from the agent\'s own files' : '',
+      s.attention ? `\n${s.attention.msg}` : '', s.failure ? `\n${s.failure.msg}` : ''].filter(Boolean).join('\n');
     // Nothing to show under it: no arrow, no "nothing running" line.
     const root = s.agentPid ? this.procs.byPid.get(s.agentPid) : null;
     const empty = !running && !s.recent.length && !(root && this.procChildren(root).length);
@@ -632,7 +718,10 @@ class Provider {
     }
     for (const [id, a] of s.agents) {
       const calls = [...s.running.values()].filter((r) => r.agent_id === id);
-      const label = a.task ? middleEllipsis(a.task.replace(/\s*\[[^\]]*\]$/, ''), 160) : `agent ${a.agent_type || ''}`.trim();
+      // Codex names its sub-agents ("Laplace"); the nickname stands in when no Agent call gave a task.
+      const am = this.meta.get(id) || {};
+      const nick = am.nickname ? `${am.nickname}${am.role ? ' (' + am.role + ')' : ''}` : '';
+      const label = a.task ? middleEllipsis(a.task.replace(/\s*\[[^\]]*\]$/, ''), 160) : nick || `agent ${a.agent_type || ''}`.trim();
       out.push(new Node(fit(label, 2), calls.length ? vscode.TreeItemCollapsibleState.Expanded : vscode.TreeItemCollapsibleState.None, {
         kind: 'group', id: `${base}/agent:${id}`, items: calls.map((r) => this.callNode(r, now, `${base}/agent:${id}`)),
         description: `${a.agent_type || 'sub-agent'} ${ago(now - a.start)}${calls.length ? ' · ' + calls.length + ' running' : ''}`,
@@ -708,35 +797,217 @@ function renderTree(provider) {
   return lines.join('\n') + '\n';
 }
 
-// ~/.claude/sessions/<pid>.json: name and busy/idle status as Claude Code itself sees them.
-function readSessionMeta() {
-  const out = new Map();
-  const dir = path.join(os.homedir(), '.claude', 'sessions');
-  let files = [];
-  try { files = fs.readdirSync(dir).filter((f) => f.endsWith('.json')); } catch { return out; }
-  for (const f of files) {
-    try {
-      const j = JSON.parse(fs.readFileSync(path.join(dir, f), 'utf8'));
-      if (j && j.sessionId) out.set(j.sessionId, { name: j.name, status: j.status, pid: j.pid });
-    } catch { /* partial write, skip */ }
+// ---------------------------------------------------------------------------
+// What the agents publish about themselves, read without their help. None of it is a documented
+// format: every read is guarded, and a missing or changed file only means less detail.
+//   Claude Code: ~/.claude/sessions/<pid>.json, one per live session (what `claude agents --json` reads):
+//     name, status busy | waiting | idle, waitingFor.
+//   Codex: ~/.codex/session_index.jsonl (thread renames), state_N.sqlite (threads: name, model, tokens,
+//     branch, sub-agent nicknames), and each thread's rollout file (how its last turn ended).
+// ---------------------------------------------------------------------------
+const ROLLOUT_TAIL = 256 * 1024;
+
+class AgentMeta {
+  constructor() {
+    this.claudeFiles = new Map(); // file name -> {mtimeMs, meta}
+    this.indexCursor = { offset: 0 };
+    this.indexNames = new Map(); // Codex thread id -> latest thread_name
+    this.rollouts = new Map(); // rollout path -> {cursor, turn}
+    this.db = null; // Codex state_N.sqlite, read only
+    this.dbFile = '';
+    this.dbCheckedAt = 0;
   }
-  // Codex: ~/.codex/session_index.jsonl holds one line per thread rename; the last one wins.
-  try {
-    for (const line of fs.readFileSync(path.join(os.homedir(), '.codex', 'session_index.jsonl'), 'utf8').split('\n')) {
-      if (!line.trim()) continue;
-      try { const j = JSON.parse(line); if (j.id && j.thread_name) out.set(j.id, { name: j.thread_name }); } catch { /* skip malformed line */ }
+
+  // Map session id -> meta, for the Claude Code sessions alive now and the Codex threads asked for or recently active.
+  read(codexIds = []) {
+    const out = new Map();
+    for (const [id, m] of this.claude()) out.set(id, m);
+    for (const [id, m] of this.codex(codexIds)) out.set(id, m);
+    return out;
+  }
+
+  claude() {
+    const out = new Map();
+    const dir = path.join(os.homedir(), '.claude', 'sessions');
+    let files = [];
+    try { files = fs.readdirSync(dir).filter((f) => f.endsWith('.json')); } catch { return out; }
+    const seen = new Set(files);
+    for (const f of this.claudeFiles.keys()) if (!seen.has(f)) this.claudeFiles.delete(f);
+    for (const f of files) {
+      const file = path.join(dir, f);
+      let cached = this.claudeFiles.get(f);
+      try {
+        const st = fs.statSync(file);
+        if (!cached || cached.mtimeMs !== st.mtimeMs) {
+          const j = JSON.parse(fs.readFileSync(file, 'utf8'));
+          cached = { mtimeMs: st.mtimeMs, meta: j && j.sessionId ? {
+            kind: 'claude', id: j.sessionId, name: j.name, status: j.status, waitingFor: j.waitingFor, statusUpdatedAt: j.statusUpdatedAt,
+            pid: j.pid, cwd: j.cwd, startedAt: j.startedAt, updatedAt: j.updatedAt, sessionKind: j.kind, version: j.version } : null };
+          this.claudeFiles.set(f, cached);
+        }
+      } catch { continue; /* partial write: keep the previous read, try again next time */ }
+      if (cached && cached.meta) out.set(cached.meta.id, cached.meta);
     }
-  } catch { /* no Codex here */ }
+    return out;
+  }
+
+  codexHome() { return process.env.CODEX_HOME || path.join(os.homedir(), '.codex'); }
+
+  // The highest-numbered state_N.sqlite, re-checked every minute (Codex bumps N on schema changes).
+  codexDb() {
+    const now = Date.now();
+    if (now - this.dbCheckedAt < 60 * 1000) return this.db;
+    this.dbCheckedAt = now;
+    let sqlite;
+    try { sqlite = require('node:sqlite'); } catch { return null; } // VS Code before Node 22.5
+    const dir = process.env.CODEX_SQLITE_HOME || this.codexHome();
+    let best = '', n = -1;
+    try {
+      for (const f of fs.readdirSync(dir)) {
+        const m = f.match(/^state_(\d+)\.sqlite$/);
+        if (m && +m[1] > n) { n = +m[1]; best = path.join(dir, f); }
+      }
+    } catch { return this.db; }
+    if (best && best !== this.dbFile) {
+      this.close();
+      try { this.db = new sqlite.DatabaseSync(best, { readOnly: true }); this.dbFile = best; } catch { this.db = null; this.dbFile = ''; }
+    }
+    return this.db;
+  }
+
+  codexThreads(ids, since) {
+    const db = this.codexDb();
+    if (!db) return [];
+    const cols = 'id, name, title, first_user_message, model, tokens_used, git_branch, agent_nickname, agent_role, reasoning_effort, cwd, rollout_path, updated_at_ms, source';
+    try {
+      const rows = ids.length ? db.prepare(`select ${cols} from threads where id in (${ids.map(() => '?').join(',')})`).all(...ids) : [];
+      // Recently active top-level threads, for sessions whose hooks never fired (not trusted yet).
+      const recent = db.prepare(`select ${cols} from threads where archived = 0 and updated_at_ms > ? and source not like '%"subagent"%'`).all(since);
+      return rows.concat(recent);
+    } catch { return []; } // schema changed: no thread details
+  }
+
+  codex(ids) {
+    const out = new Map();
+    // ~/.codex/session_index.jsonl: one line per thread rename, append-only; the last one wins.
+    const index = path.join(this.codexHome(), 'session_index.jsonl');
+    const lines = readAppended(index, this.indexCursor);
+    if (this.indexCursor.reset) this.indexNames.clear();
+    for (const line of lines) {
+      try { const j = JSON.parse(line); if (j.id && j.thread_name) this.indexNames.set(j.id, j.thread_name); } catch { /* skip malformed line */ }
+    }
+    const since = Date.now() - cfg().get('staleMinutes', 15) * 60 * 1000;
+    for (const r of this.codexThreads(ids.map((x) => x.id), since)) {
+      if (out.has(r.id)) continue;
+      // The title Codex generated; until it has one, `title` is just the first prompt.
+      const generated = r.title && r.title !== r.first_user_message ? r.title : '';
+      out.set(r.id, { kind: 'codex', id: r.id, name: r.name || this.indexNames.get(r.id) || generated, model: r.model, tokens: r.tokens_used,
+        branch: r.git_branch, nickname: r.agent_nickname, role: r.agent_role, effort: r.reasoning_effort, cwd: r.cwd,
+        rollout: r.rollout_path, updatedAt: r.updated_at_ms, subagent: /"subagent"/.test(r.source || '') });
+    }
+    for (const [id, name] of this.indexNames) if (!out.has(id)) out.set(id, { kind: 'codex', id, name });
+    for (const x of ids) if (!out.has(x.id)) out.set(x.id, { kind: 'codex', id: x.id }); // no database: the hooks' rollout path still works
+    // How each thread's last turn ended, for the sessions that need it and for threads recently active without hooks.
+    // The hook's transcript path is the file being written; the database's may be an older one.
+    const want = new Map(ids.filter((x) => x.needTurn).map((x) => [x.id, x.transcript]));
+    const hooked = new Set(ids.map((x) => x.id));
+    const used = new Set();
+    for (const [id, m] of out) {
+      if (m.subagent) continue; // sub-agents are only looked up for their nickname
+      const file = want.has(id) ? want.get(id) || m.rollout : !hooked.has(id) && m.updatedAt > since ? m.rollout : null;
+      if (file) { m.turn = this.lastTurn(file); used.add(file); }
+    }
+    for (const p of this.rollouts.keys()) if (!used.has(p)) this.rollouts.delete(p);
+    return out;
+  }
+
+  // Last turn of a rollout file: {id, status: inProgress | completed | failed | interrupted, at, error}.
+  lastTurn(file) {
+    let r = this.rollouts.get(file);
+    if (!r) {
+      // First read: only the tail. Its first line is probably partial and fails to parse.
+      let size = 0;
+      try { size = fs.statSync(file).size; } catch { return null; }
+      r = { cursor: { offset: Math.max(0, size - ROLLOUT_TAIL) }, turn: null };
+      this.rollouts.set(file, r);
+    }
+    for (const line of readAppended(file, r.cursor)) {
+      if (!line.includes('"event_msg"') || !/"(task_started|task_complete|turn_aborted)"/.test(line)) continue;
+      let j;
+      try { j = JSON.parse(line); } catch { continue; }
+      const p = j.payload || {};
+      const at = Date.parse(j.timestamp || '') || Date.now();
+      if (p.type === 'task_started') r.turn = { id: p.turn_id, status: 'inProgress', at };
+      else if (p.type === 'turn_aborted') r.turn = { id: p.turn_id, status: 'interrupted', at };
+      else if (p.type === 'task_complete') {
+        const e = p.error;
+        r.turn = { id: p.turn_id, status: e ? 'failed' : 'completed', at,
+          error: e ? [e.codex_error_info || e.codexErrorInfo, e.message].filter((x) => typeof x === 'string').join(': ') || 'turn failed' : null };
+      }
+    }
+    return r.turn;
+  }
+
+  close() {
+    if (this.db) { try { this.db.close(); } catch { /* ignore */ } }
+    this.db = null;
+    this.dbFile = '';
+  }
+}
+
+// Sessions the agents report as live but that never reached the event log (started before the hooks were
+// installed, or Codex hooks not trusted yet). Rebuilt on every scan, never stored.
+function adoptSessions(meta, events, procs) {
+  const out = [];
+  const codexRunning = procs.roots.some((r) => r.kind === 'codex');
+  for (const m of meta.values()) {
+    if (events.sessions.has(m.id)) continue;
+    if (m.kind === 'claude') {
+      if (!m.pid || !procs.available || !procs.byPid.has(m.pid)) continue;
+      const s = blankSession(m.id, 'claude');
+      Object.assign(s, { cwd: m.cwd || '', agentPid: m.pid, lastTs: m.updatedAt || m.startedAt || 0, idle: m.status !== 'busy', adopted: true });
+      if (m.status === 'waiting') s.attention = { level: 'blocked', msg: m.waitingFor || 'waiting for you', t: m.statusUpdatedAt || 0, source: 'status' };
+      out.push(s);
+    } else if (m.kind === 'codex' && codexRunning && m.cwd && !m.subagent && m.turn && m.turn.status === 'inProgress') {
+      // A Codex thread has no process of its own (the app-server hosts them all): only a turn in progress says it is live.
+      const s = blankSession(m.id, 'codex');
+      Object.assign(s, { cwd: m.cwd, lastTs: m.updatedAt || m.turn.at, idle: false, turnStart: m.turn.at, adopted: true });
+      out.push(s);
+    }
+  }
   return out;
+}
+
+// Codex sessions and sub-agents the meta reader should look up, with the rollout file each hook reported.
+// Only a session that may still be running, or ended its turn recently (a failure to show), needs its last turn.
+function codexLookups(events) {
+  const out = [];
+  const recent = Date.now() - cfg().get('staleMinutes', 15) * 60 * 1000;
+  for (const s of events.sessions.values()) {
+    if (s.kind !== 'codex' || s.ended) continue;
+    out.push({ id: s.id, transcript: s.transcript, needTurn: !s.idle || hasForeground(s) || s.lastTs > recent });
+    for (const id of s.agents.keys()) out.push({ id, transcript: null, needTurn: false });
+  }
+  return out;
+}
+
+// One scan: new events, what the agents say about themselves, processes; then reconcile all three.
+async function refreshState(events, provider, agentMeta) {
+  events.readNew();
+  provider.meta = agentMeta.read(codexLookups(events));
+  provider.procs = await scanProcesses();
+  events.reconcile(provider.procs, (r) => provider.procChildrenAll(r));
+  events.reconcileState(provider.meta);
+  provider.adopted = adoptSessions(provider.meta, events, provider.procs);
 }
 
 async function dumpMain() {
   const events = new EventState();
   events.loadInitial();
   const provider = new Provider(events);
-  provider.meta = readSessionMeta();
-  provider.procs = await scanProcesses();
-  events.reconcile(provider.procs, (r) => provider.procChildrenAll(r));
+  const agentMeta = new AgentMeta();
+  await refreshState(events, provider, agentMeta);
+  agentMeta.close();
   process.stdout.write(renderTree(provider));
 }
 
@@ -770,13 +1041,14 @@ function activate(context) {
     status.show();
   }
 
+  const agentMeta = new AgentMeta();
   let timer = null;
   let lastText = '';
-  async function tick() {
-    events.readNew();
-    provider.meta = readSessionMeta();
-    provider.procs = await scanProcesses();
-    events.reconcile(provider.procs, (r) => provider.procChildrenAll(r));
+  // One scan at a time: a burst of hook events asks for a scan while one runs, and gets exactly one more after it.
+  let scanning = null;
+  let again = false;
+  async function scan() {
+    await refreshState(events, provider, agentMeta);
     for (const pid of provider.paused) if (!provider.procs.byPid.has(pid)) provider.paused.delete(pid);
     provider.refresh();
     updateStatus();
@@ -785,6 +1057,19 @@ function activate(context) {
       const text = renderTree(provider);
       if (text !== lastText) { fs.writeFileSync(path.join(path.dirname(logPath()), 'tree.txt'), text); lastText = text; }
     } catch { /* ignore */ }
+  }
+  function tick() {
+    if (scanning) { again = true; return scanning; }
+    scanning = scan().catch(() => { /* next tick retries */ }).finally(() => {
+      scanning = null;
+      if (again) { again = false; tick(); }
+    });
+    return scanning;
+  }
+  let soon = null;
+  function tickSoon() {
+    if (soon) return;
+    soon = setTimeout(() => { soon = null; tick(); }, 150);
   }
   function schedule() {
     if (timer) clearInterval(timer);
@@ -800,7 +1085,7 @@ function activate(context) {
     const dir = path.dirname(logPath());
     try { fs.mkdirSync(dir, { recursive: true }); } catch { /* ignore */ }
     try {
-      watcher = fs.watch(dir, (_e, name) => { if (!name || name === path.basename(logPath())) tick(); });
+      watcher = fs.watch(dir, (_e, name) => { if (!name || name === path.basename(logPath())) tickSoon(); });
     } catch { /* fall back to polling only */ }
   }
   watchLog();
@@ -868,7 +1153,7 @@ function activate(context) {
       const text = node && node.p ? cleanCommand(node.p.command) : node && node.ev ? node.ev.summary : '';
       if (text) vscode.env.clipboard.writeText(text);
     }),
-    { dispose: () => { if (timer) clearInterval(timer); if (watcher) watcher.close(); } },
+    { dispose: () => { if (timer) clearInterval(timer); if (soon) clearTimeout(soon); if (watcher) watcher.close(); agentMeta.close(); } },
   );
 }
 

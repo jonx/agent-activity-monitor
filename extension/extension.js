@@ -177,6 +177,8 @@ class EventState {
         if (ev.turn_id) s.turnId = ev.turn_id;
         if (s.attention && (s.attention.level === 'idle' || (s.attention.ctx && this.answered(s, ev)))) s.attention = null;
         const key = ev.tool_use_id || `${ev.tool}-${t}`;
+        // Async hooks can land out of order: this call's PostToolUse may already be in.
+        if (s.endedFirst && s.endedFirst.delete(key)) break;
         s.running.set(key, { ...ev, start: t, key });
         if (ev.tool === 'AskUserQuestion') s.attention = { level: 'blocked', msg: 'asks you a question', t, ctx: { agentId: ev.agent_id || null } };
         break;
@@ -192,6 +194,14 @@ class EventState {
         }
         const started = key ? s.running.get(key) : null;
         if (this.answered(s, { ...ev, tool: started ? started.tool : ev.tool })) s.attention = null;
+        if (!started && ev.tool_use_id) {
+          // A call we closed without its result (see reconcile) can still report it: keep only the real one.
+          s.recent = s.recent.filter((x) => x.tool_use_id !== ev.tool_use_id);
+          // Or its PreToolUse has not landed yet (async hooks): remember it ended, so that one opens nothing.
+          s.endedFirst = s.endedFirst || new Set();
+          s.endedFirst.add(ev.tool_use_id);
+          if (s.endedFirst.size > 200) s.endedFirst.delete(s.endedFirst.values().next().value);
+        }
         const bg = !!(ev.background || (started && started.background));
         if (bg && started && ev.event === 'PostToolUse' && ev.tool === 'Agent' && !started.agentId) {
           // Background Agent call: its sub-agent starts after this; keep the description for pairing.
@@ -227,6 +237,8 @@ class EventState {
       case 'SubagentStop': {
         const id = ev.agent_id && s.agents.has(ev.agent_id) ? ev.agent_id : s.agents.keys().next().value;
         if (id) s.agents.delete(id);
+        // The sub-agent is done, so are its calls (Codex sends no PostToolUse for a failed one).
+        for (const [k, r] of s.running) if (!r.bg && r.agent_id === id) s.running.delete(k);
         break;
       }
       default:
@@ -237,6 +249,7 @@ class EventState {
   // Background calls: finished once no process under the session's agent runs that command any more.
   reconcile(procs, procChildrenAll) {
     const now = Date.now();
+    const codexClaimed = new Map(); // app-server pid -> pids claimed by a call (one app-server hosts many threads)
     for (const s of this.sessions.values()) {
       const root = s.agentPid ? procs.byPid.get(s.agentPid) : null;
       const live = root ? procChildrenAll(root) : [];
@@ -250,6 +263,22 @@ class EventState {
         s.running.delete(k);
         this.pushRecent(s, { ...r, end: now, ok: true });
       }
+      // Codex sends no PostToolUse for a shell command that fails, nor for one still running when the tool
+      // returns (it only does if a later poll sees it finish). Such a call is over once no process it started
+      // is left under the agent. Newest first: each call takes the closest process started after it.
+      if (s.kind !== 'codex' || !root || !procs.available) continue;
+      if (!codexClaimed.has(root.pid)) codexClaimed.set(root.pid, new Set());
+      const taken = codexClaimed.get(root.pid);
+      const cmds = codexCommandProcs(root);
+      const shell = [...s.running].filter(([, r]) => !r.bg && r.tool === 'Bash').sort((x, y) => y[1].start - x[1].start);
+      for (const [k, r] of shell) {
+        if (now - r.start < 10000) continue; // a command that ends normally reports within this
+        const p = cmds.filter((q) => !taken.has(q.pid) && startedWith(r, q, now))
+          .sort((a, b) => (etimeMs(b.etime) || 0) - (etimeMs(a.etime) || 0))[0];
+        if (p) { r.pid = p.pid; taken.add(p.pid); continue; }
+        s.running.delete(k);
+        this.pushRecent(s, { ...r, end: now, ok: true, lost: true });
+      }
     }
   }
 
@@ -260,7 +289,7 @@ class EventState {
       const m = meta.get(s.id);
       if (!m || s.ended) continue;
       if (m.kind === 'claude') this.reconcileClaude(s, m);
-      else if (m.turn) this.reconcileCodex(s, m.turn);
+      else this.reconcileCodex(s, m, meta);
     }
   }
 
@@ -275,9 +304,20 @@ class EventState {
     if (m.status === 'idle' && at > s.lastTs + 2000 && stale) this.finishTurn(s);
   }
 
-  // Codex: how its last turn ended, from the rollout file. Codex has no StopFailure; a failed turn only shows there.
-  reconcileCodex(s, turn) {
-    if (turn.status === 'inProgress') return;
+  // Codex: what its rollout files say. A call whose end is recorded there is over: Codex sends no PostToolUse
+  // for a failed call (an MCP tool returning isError, a command exiting non-zero). Sub-agents write their own rollout.
+  // The last turn says how the turn ended; Codex has no StopFailure, so a failed turn only shows there.
+  reconcileCodex(s, m, meta) {
+    for (const [k, r] of s.running) {
+      if (r.bg || !r.tool_use_id) continue;
+      const sub = r.agent_id ? meta.get(r.agent_id) : null;
+      const e = (m.calls && m.calls.get(r.tool_use_id)) || (sub && sub.calls && sub.calls.get(r.tool_use_id));
+      if (!e) continue;
+      s.running.delete(k);
+      this.pushRecent(s, { ...r, end: e.at, ok: e.ok, error: e.error || null, exit_code: e.exitCode != null ? e.exitCode : null });
+    }
+    const turn = m.turn;
+    if (!turn || turn.status === 'inProgress') return;
     // Not our turn (an older one): the rollout has not caught up with the prompt yet.
     if (s.turnId ? turn.id !== s.turnId : turn.at < s.turnStart) return;
     if (turn.status === 'failed' && !s.failure) s.failure = { msg: turn.error || 'turn failed', t: turn.at };
@@ -383,12 +423,45 @@ function middleEllipsis(text, max) {
   return text.slice(0, head) + '…' + text.slice(text.length - tail);
 }
 
-// ps etime "[[dd-]hh:]mm:ss" -> "14s", "2m05", "1h12"
-function shortEtime(etime) {
+// ps etime "[[dd-]hh:]mm:ss" -> milliseconds, or null (Windows rows carry a display string instead).
+function etimeMs(etime) {
   const m = String(etime).match(/^(?:(\d+)-)?(?:(\d+):)?(\d+):(\d+)$/);
-  if (!m) return etime;
-  const s = (+(m[1] || 0)) * 86400 + (+(m[2] || 0)) * 3600 + (+m[3]) * 60 + (+m[4]);
-  return ago(s * 1000);
+  if (!m) return null;
+  return ((+(m[1] || 0)) * 86400 + (+(m[2] || 0)) * 3600 + (+m[3]) * 60 + (+m[4])) * 1000;
+}
+// ps etime -> "14s", "2m05", "1h12"
+function shortEtime(etime) {
+  const ms = etimeMs(etime);
+  return ms == null ? etime : ago(ms);
+}
+
+// Processes Codex started for shell commands: its own children, and those of its helpers.
+function codexCommandProcs(root) {
+  const out = [];
+  for (const k of root.kids) {
+    if (rootKind(k.command) || !interesting(k)) continue;
+    if (isHelper(k.command)) out.push(...k.kids.filter(interesting));
+    else out.push(k);
+  }
+  return out;
+}
+
+// Was this process started by this Codex shell call? It started after the call (ps and the log both have
+// one-second resolution), and its command fits the call's: Codex runs `zsh -lc <cmd>`, and the shell often
+// execs the last program, so only that program's arguments or name may be left.
+function startedWith(call, proc, now) {
+  const age = etimeMs(proc.etime);
+  if (age != null && now - age < call.start - 3000) return false;
+  const c = normCmd(call.command || '');
+  const pc = cleanCommand(proc.command).replace(/^\/bin\/(?:ba|z)?sh -l?c /, '');
+  if (!c || !pc) return false;
+  if (c.includes(pc) || pc.includes(c)) return true;
+  const [argv0, ...rest] = pc.split(' ');
+  const args = rest.join(' ');
+  if (args.length >= 6) return c.includes(args); // real arguments must be in the call's command
+  const base = (w) => w.split('/').pop().toLowerCase().replace(/[\d.]+$/, '');
+  const b = base(argv0);
+  return !!b && c.split(/[\s;&|()]+/).some((w) => base(w) === b);
 }
 
 // Deepest running descendant, for wrappers: what is actually executing right now.
@@ -713,7 +786,7 @@ class Provider {
     // Direct calls (not made by a sub-agent, and not the Agent call that a sub-agent node already represents).
     const base = `session:${s.id}`;
     for (const r of s.running.values()) {
-      if (r.agent_id || r.agentId) continue;
+      if ((r.agent_id && s.agents.has(r.agent_id)) || (r.agentId && s.agents.has(r.agentId))) continue;
       out.push(this.callNode(r, now, base));
     }
     for (const [id, a] of s.agents) {
@@ -742,13 +815,13 @@ class Provider {
       out.push(new Node('Recent', vscode.TreeItemCollapsibleState.Collapsed, {
         kind: 'group', id: `${base}/recent`,
         items: s.recent.map((r) => {
-          const status = r.denied ? 'denied' : !r.ok ? (r.exit_code != null ? `exit ${r.exit_code}` : r.interrupted ? 'interrupted' : 'failed') : '';
+          const status = r.denied ? 'denied' : r.lost ? 'no result' : !r.ok ? (r.exit_code != null ? `exit ${r.exit_code}` : r.interrupted ? 'interrupted' : 'failed') : '';
           const tag = `${r.tool}${r.background ? ' bg' : ''}${r.agent_id ? ' agent' : ''}`;
           return new Node(fit(shortSummary(r), 3), vscode.TreeItemCollapsibleState.None, {
             kind: 'leaf', ev: r, id: `${base}/recent:${r.tool_use_id || r.end}`,
             description: `${status ? status + ' · ' : ''}${tag} ${ago(r.end - r.start)} · ${new Date(r.end).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`,
             tooltip: r.denied ? `PERMISSION DENIED\n${r.summary}` : r.error ? `${r.tool} ${status}\n${r.summary}\n\n${r.error}` : `${r.tool}\n${r.summary}${r.command ? '\n\n' + r.command : ''}`,
-            iconPath: new vscode.ThemeIcon(r.ok ? 'check' : r.denied ? 'circle-slash' : 'error', r.ok ? COLOR.idle() : r.denied ? COLOR.denied() : COLOR.error()),
+            iconPath: new vscode.ThemeIcon(r.lost ? 'circle-outline' : r.ok ? 'check' : r.denied ? 'circle-slash' : 'error', r.ok ? COLOR.idle() : r.denied ? COLOR.denied() : COLOR.error()),
             contextValue: 'tool',
             command: { command: 'agentActivity.openItem', title: 'Open', arguments: [r] },
           });
@@ -805,7 +878,39 @@ function renderTree(provider) {
 //   Codex: ~/.codex/session_index.jsonl (thread renames), state_N.sqlite (threads: name, model, tokens,
 //     branch, sub-agent nicknames), and each thread's rollout file (how its last turn ended).
 // ---------------------------------------------------------------------------
-const ROLLOUT_TAIL = 256 * 1024;
+const ROLLOUT_TAIL = 16 * 1024 * 1024; // first read of a rollout: enough to reach the start of a long turn
+const ROLLOUT_CALLS = 2000;
+const ROLLOUT_EVENTS = /"(task_started|task_complete|turn_aborted|mcp_tool_call_end|patch_apply_end|web_search_end|exec_command_end|item_completed)"/;
+
+// A rollout event_msg that records the end of a tool call, as {id, ok, error, exitCode}. Legacy threads write
+// <kind>_end events (shell commands have none in practice: the process scan covers them); paginated threads
+// write item_completed.
+function callEnd(p) {
+  const text = (x) => (typeof x === 'string' ? x : x == null ? '' : JSON.stringify(x)).slice(-400);
+  switch (p.type) {
+    case 'mcp_tool_call_end': {
+      const res = p.result || {};
+      const ok = !!res.Ok && !res.Ok.isError;
+      const content = res.Ok && Array.isArray(res.Ok.content) && res.Ok.content[0] ? res.Ok.content[0].text : null;
+      return p.call_id ? { id: p.call_id, ok, error: ok ? null : text(res.Err || content || 'tool error') } : null;
+    }
+    case 'patch_apply_end':
+      return p.call_id ? { id: p.call_id, ok: p.success !== false, error: p.success === false ? text(p.stderr || 'patch failed') : null } : null;
+    case 'web_search_end':
+      return p.call_id ? { id: p.call_id, ok: true } : null;
+    case 'exec_command_end':
+      return p.call_id ? { id: p.call_id, ok: p.exit_code === 0, exitCode: p.exit_code, error: p.exit_code === 0 ? null : text(p.stderr) } : null;
+    case 'item_completed': {
+      const it = p.item || {};
+      if (!it.id || !['CommandExecution', 'McpToolCall', 'FileChange', 'WebSearch'].includes(it.type)) return null;
+      const code = it.exit_code != null && it.exit_code !== '' ? Number(it.exit_code) : null;
+      const ok = it.status !== 'failed' && (code == null || code === 0);
+      return { id: it.id, ok, exitCode: code, error: ok ? null : text(it.stderr || it.error || 'failed') };
+    }
+    default:
+      return null;
+  }
+}
 
 class AgentMeta {
   constructor() {
@@ -913,30 +1018,37 @@ class AgentMeta {
     const hooked = new Set(ids.map((x) => x.id));
     const used = new Set();
     for (const [id, m] of out) {
-      if (m.subagent) continue; // sub-agents are only looked up for their nickname
+      if (m.subagent && !want.has(id)) continue; // a sub-agent's rollout is only read while it has calls open
       const file = want.has(id) ? want.get(id) || m.rollout : !hooked.has(id) && m.updatedAt > since ? m.rollout : null;
-      if (file) { m.turn = this.lastTurn(file); used.add(file); }
+      if (file) { const r = this.readRollout(file); if (r) { m.turn = r.turn; m.calls = r.ended; } used.add(file); }
     }
     for (const p of this.rollouts.keys()) if (!used.has(p)) this.rollouts.delete(p);
     return out;
   }
 
-  // Last turn of a rollout file: {id, status: inProgress | completed | failed | interrupted, at, error}.
-  lastTurn(file) {
+  // What a rollout file says: its last turn {id, status: inProgress | completed | failed | interrupted, at, error},
+  // and the calls whose end it recorded (call id -> {ok, at, error, exitCode}), the most recent ROLLOUT_CALLS of them.
+  readRollout(file) {
     let r = this.rollouts.get(file);
     if (!r) {
       // First read: only the tail. Its first line is probably partial and fails to parse.
       let size = 0;
       try { size = fs.statSync(file).size; } catch { return null; }
-      r = { cursor: { offset: Math.max(0, size - ROLLOUT_TAIL) }, turn: null };
+      r = { cursor: { offset: Math.max(0, size - ROLLOUT_TAIL) }, turn: null, ended: new Map() };
       this.rollouts.set(file, r);
     }
     for (const line of readAppended(file, r.cursor)) {
-      if (!line.includes('"event_msg"') || !/"(task_started|task_complete|turn_aborted)"/.test(line)) continue;
+      if (!line.includes('"event_msg"') || !ROLLOUT_EVENTS.test(line)) continue;
       let j;
       try { j = JSON.parse(line); } catch { continue; }
       const p = j.payload || {};
       const at = Date.parse(j.timestamp || '') || Date.now();
+      const end = callEnd(p);
+      if (end) {
+        r.ended.set(end.id, { ...end, at });
+        if (r.ended.size > ROLLOUT_CALLS) r.ended.delete(r.ended.keys().next().value);
+        continue;
+      }
       if (p.type === 'task_started') r.turn = { id: p.turn_id, status: 'inProgress', at };
       else if (p.type === 'turn_aborted') r.turn = { id: p.turn_id, status: 'interrupted', at };
       else if (p.type === 'task_complete') {
@@ -945,7 +1057,7 @@ class AgentMeta {
           error: e ? [e.codex_error_info || e.codexErrorInfo, e.message].filter((x) => typeof x === 'string').join(': ') || 'turn failed' : null };
       }
     }
-    return r.turn;
+    return r;
   }
 
   close() {
@@ -986,7 +1098,9 @@ function codexLookups(events) {
   for (const s of events.sessions.values()) {
     if (s.kind !== 'codex' || s.ended) continue;
     out.push({ id: s.id, transcript: s.transcript, needTurn: !s.idle || hasForeground(s) || s.lastTs > recent });
-    for (const id of s.agents.keys()) out.push({ id, transcript: null, needTurn: false });
+    // A sub-agent's rollout is read while it has calls open: their end is recorded there.
+    const open = new Set([...s.running.values()].filter((r) => !r.bg && r.agent_id).map((r) => r.agent_id));
+    for (const id of new Set([...s.agents.keys(), ...open])) out.push({ id, transcript: null, needTurn: open.has(id) });
   }
   return out;
 }

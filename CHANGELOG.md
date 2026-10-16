@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.3.1 - 2026-10-16
+
+- Fixed: Codex calls that never end in the view. Codex sends no PostToolUse
+  for a call that fails (an MCP tool returning an error, a command exiting
+  non-zero) or for a shell command still running when the tool returns.
+  - A call whose end is in the rollout file (MCP, patch, web search; commands
+    in paginated threads) is closed with its result; sub-agents' rollouts are
+    read too.
+  - A foreground shell call is closed ("no result") once no process started
+    with it is left under Codex.
+- Fixed: async hooks can land out of order; a PostToolUse logged before its
+  PreToolUse no longer leaves the call running forever (Claude Code and Codex).
+- Fixed: a sub-agent's open calls are dropped when it stops, and calls of a
+  sub-agent the view does not know are shown instead of only counted.
+
 ## 0.3.0 - 2026-10-16
 
 - A turn that ends on an error no longer spins forever: Claude Code's

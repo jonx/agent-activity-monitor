@@ -2,7 +2,7 @@
   "name": "agent-activity-monitor",
   "displayName": "Agent Activity Monitor",
   "description": "See what Claude Code and Codex are running right now: commands, background jobs, sub-agents and processes, per session and per project.",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "publisher": "Jkn",
   "author": {
     "name": "John Knipper",

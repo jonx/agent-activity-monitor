@@ -89,9 +89,12 @@ next to them). Without `--hooks-only` it also symlinks the extension into
 yourself:
 
 ```sh
-cd extension && npx @vscode/vsce package --no-dependencies -o ../agent-activity-monitor.vsix
-code --install-extension ../agent-activity-monitor.vsix
+cd extension && npm run package     # writes ../agent-activity-monitor-<version>.vsix
+code --install-extension ../agent-activity-monitor-*.vsix
 ```
+
+`extension/README.md`, `CHANGELOG.md` and `LICENSE` are symlinks to the files
+at the root, so the package carries them; relative links point to GitHub.
 
 Do not combine the symlink and the VSIX: remove the symlink first.
 

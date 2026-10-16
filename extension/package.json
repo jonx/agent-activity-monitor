@@ -9,27 +9,37 @@
     "email": "code@jkn.me"
   },
   "license": "MIT",
+  "pricing": "Free",
   "icon": "media/icon.png",
   "repository": {
     "type": "git",
-    "url": "https://github.com/jonx/agent-activity-monitor"
+    "url": "https://github.com/jonx/agent-activity-monitor",
+    "directory": "extension"
   },
   "homepage": "https://github.com/jonx/agent-activity-monitor#readme",
   "bugs": {
     "url": "https://github.com/jonx/agent-activity-monitor/issues"
   },
+  "qna": "https://github.com/jonx/agent-activity-monitor/issues",
   "keywords": [
     "claude",
     "claude code",
+    "anthropic",
     "codex",
+    "openai",
     "agent",
+    "ai agents",
+    "sub-agents",
+    "hooks",
     "monitor",
     "processes",
+    "background jobs",
     "activity"
   ],
   "categories": [
-    "Other",
-    "Visualization"
+    "AI",
+    "Visualization",
+    "Other"
   ],
   "galleryBanner": {
     "color": "#1b2440",
@@ -45,6 +55,15 @@
     "onStartupFinished"
   ],
   "main": "./extension.js",
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": true
+    },
+    "virtualWorkspaces": true
+  },
+  "scripts": {
+    "package": "npx -y @vscode/vsce@4 package --no-dependencies --baseContentUrl https://github.com/jonx/agent-activity-monitor/blob/main --baseImagesUrl https://github.com/jonx/agent-activity-monitor/raw/main -o ../agent-activity-monitor-$npm_package_version.vsix"
+  },
   "contributes": {
     "viewsContainers": {
       "activitybar": [

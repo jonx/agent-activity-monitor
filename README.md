@@ -98,6 +98,10 @@ at the root, so the package carries them; relative links point to GitHub.
 
 Do not combine the symlink and the VSIX: remove the symlink first.
 
+The hook commands are short (`~/…/log-event.sh <event>`), because Claude Code
+prints them in its compaction summary and in hook errors. In Codex each hook is
+named "Agent Activity: <event>".
+
 Codex (0.154+) does not run a hook until you have trusted it, and the VS Code
 extension never asks: until then a Codex session only shows up while a turn is
 in progress (from its own files), without its tool calls. Start the Codex TUI once, run `/hooks` and trust the

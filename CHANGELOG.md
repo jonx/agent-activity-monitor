@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- Shorter hook commands: `~/agent-activity-monitor/hooks/log-event.sh PreCompact`
+  instead of the full path and a long comment. Claude Code prints this command
+  for each hook in its compaction summary and in hook errors. `install.sh` now
+  rewrites its Claude Code entries too, so an older form is replaced.
+- Codex hooks are named ("Agent Activity: PreToolUse") through `statusMessage`,
+  so they no longer appear as "Hook 1, 2, 3" when Codex asks to trust them.
+  After running `install.sh`, Codex asks to trust the 12 hooks once more.
+
 ## 0.3.1 - 2026-10-16
 
 - Fixed: Codex calls that never end in the view. Codex sends no PostToolUse

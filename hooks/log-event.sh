@@ -71,6 +71,7 @@ jq -c \
     # Stop (Claude Code): background work still in flight when the turn ended.
     background_tasks: (if .background_tasks then [.background_tasks[] | {id, type, status, description: (.description // "" | .[0:240]), command: (.command // null | if . then .[0:600] else . end)}] else null end)
   } | with_entries(select(.value != null))' >> "$LOG" 2>/dev/null
-# Claude Code lists compaction hooks in its "Compacted" summary; ask it not to show ours.
+# Some Claude Code versions leave hooks that answer suppressOutput out of their "Compacted" summary. 2.1.301 lists each
+# one by its command, which install.sh keeps short.
 case "$EVENT" in PreCompact|PostCompact) printf '{"suppressOutput":true}\n' ;; esac
 exit 0

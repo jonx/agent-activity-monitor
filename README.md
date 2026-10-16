@@ -79,7 +79,7 @@ Not on the Marketplace yet: the extension ships as a VSIX on the
 
 2. Install the extension: download the `.vsix` from the latest release, then
    `Extensions: Install from VSIX...` in VS Code, or
-   `code --install-extension agent-activity-monitor-0.1.0.vsix`.
+   `code --install-extension agent-activity-monitor-0.3.0.vsix`.
 
 The view appears in the activity bar after a reload.
 

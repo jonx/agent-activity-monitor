@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.0 - 2026-10-16
 
 - A turn that ends on an error no longer spins forever: Claude Code's
   `StopFailure` hook is registered, and a failed Codex turn is read from its

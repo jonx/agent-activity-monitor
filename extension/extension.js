@@ -753,7 +753,7 @@ class Provider {
       m.model ? `model ${m.model}` : '', m.tokens ? `tokens ${m.tokens.toLocaleString()}` : '', m.branch ? `branch ${m.branch}` : '',
       s.permissionMode ? `permissions ${s.permissionMode}` : '', s.effort || m.effort ? `effort ${s.effort || m.effort}` : '',
       s.adopted ? (s.kind === 'codex' ? 'no hook events: read from its rollout file (approve the Codex hooks with /hooks for live calls and processes)'
-        : 'no hook events: state from the agent\'s own files') : '',
+        : 'no hook events: read from its transcript and session file') : '',
       s.attention ? `\n${s.attention.msg}` : '', s.failure ? `\n${s.failure.msg}` : ''].filter(Boolean).join('\n');
     // Nothing to show under it: no arrow, no "nothing running" line.
     const root = s.agentPid ? this.procs.byPid.get(s.agentPid) : null;
@@ -956,12 +956,30 @@ function callEnd(p) {
   }
 }
 
+// Claude Code transcript: ~/.claude/projects/<cwd with every non-alphanumeric as "-">/<session id>.jsonl
+function claudeTranscript(cwd, sessionId) {
+  if (!cwd || !sessionId) return null;
+  return path.join(os.homedir(), '.claude', 'projects', cwd.replace(/[^A-Za-z0-9]/g, '-'), `${sessionId}.jsonl`);
+}
+// What a Claude Code tool call is about: the same choice the hook makes for its summary.
+function claudeSummary(name, input) {
+  const i = input || {};
+  const clip = (x) => String(x == null ? '' : x).slice(0, 240);
+  if (name === 'Bash' || name === 'Monitor') return clip(i.description || i.command);
+  if (name === 'Agent') return clip(`${i.description || 'agent'} [${i.subagent_type || 'general'}]`);
+  if (name === 'Workflow') return clip(i.name || 'workflow');
+  if (name === 'Skill') return clip(i.skill);
+  return clip(i.file_path || i.pattern || i.path || i.url || '');
+}
+const TRANSCRIPT_LINE_MAX = 4 * 1024 * 1024; // longer lines (huge tool results) are only scanned for their ids
+
 class AgentMeta {
   constructor() {
     this.claudeFiles = new Map(); // file name -> {mtimeMs, meta}
     this.indexCursor = { offset: 0 };
     this.indexNames = new Map(); // Codex thread id -> latest thread_name
     this.rollouts = new Map(); // rollout path -> {cursor, turn}
+    this.transcripts = new Map(); // Claude Code transcript path -> what it says (readTranscript)
     this.db = null; // Codex state_N.sqlite, read only
     this.dbFile = '';
     this.dbCheckedAt = 0;
@@ -1124,6 +1142,63 @@ class AgentMeta {
     return r;
   }
 
+  // A Claude Code transcript, for a session whose hooks never fired: the calls still open (tool_use without its
+  // tool_result), the last ones finished, the last prompt and when the turn started.
+  readTranscript(file) {
+    let r = this.transcripts.get(file);
+    if (!r) {
+      let size = 0;
+      try { size = fs.statSync(file).size; } catch { return null; }
+      r = { cursor: { offset: Math.max(0, size - ROLLOUT_TAIL) }, open: new Map(), recent: [], prompt: '', title: '', turnStart: 0, turnCalls: 0 };
+      this.transcripts.set(file, r);
+    }
+    for (const line of readAppended(file, r.cursor)) {
+      const uses = line.includes('"tool_use"');
+      const results = line.includes('"tool_result"');
+      if (!uses && !results && !line.includes('"last-prompt"') && !line.includes('"ai-title"') && !line.includes('"type":"user"')) continue;
+      let j = null;
+      if (line.length <= TRANSCRIPT_LINE_MAX) { try { j = JSON.parse(line); } catch { /* partial first line */ } }
+      if (!j) {
+        // Too long to parse (or cut): its results still close their calls.
+        if (results) for (const m of line.matchAll(/"tool_use_id":"([^"]+)"/g)) r.open.delete(m[1]);
+        continue;
+      }
+      const at = Date.parse(j.timestamp || '') || Date.now();
+      if (j.type === 'last-prompt') { r.prompt = String(j.lastPrompt || ''); continue; }
+      if (j.type === 'ai-title') { r.title = String(j.aiTitle || ''); continue; }
+      const content = j.message && j.message.content;
+      if (j.type === 'user' && !j.isSidechain && (typeof content === 'string' || (Array.isArray(content) && content.some((c) => c.type === 'text')))) {
+        // The user's own words start a turn; tool results and harness notes do not.
+        const text = typeof content === 'string' ? content : content.filter((c) => c.type === 'text').map((c) => c.text).join(' ');
+        if (text && !/^\s*</.test(text)) { r.turnStart = at; r.turnCalls = 0; }
+      }
+      // Only the conversation itself: other records (api-request-blob) replay the same tool_use blocks.
+      if (!Array.isArray(content) || j.isSidechain || (j.type !== 'assistant' && j.type !== 'user')) continue;
+      for (const c of content) {
+        if (c.type === 'tool_use' && c.id && j.type === 'assistant') {
+          const input = c.input || {};
+          r.open.set(c.id, { tool: c.name, tool_use_id: c.id, key: c.id, start: at, summary: claudeSummary(c.name, input),
+            command: c.name === 'Bash' || c.name === 'Monitor' ? String(input.command || '').slice(0, 600) : null, background: !!input.run_in_background });
+          if (r.open.size > 50) r.open.delete(r.open.keys().next().value);
+          r.turnCalls += 1;
+        } else if (c.type === 'tool_result' && c.tool_use_id && j.type === 'user') {
+          const call = r.open.get(c.tool_use_id);
+          r.open.delete(c.tool_use_id);
+          if (call) {
+            const text = Array.isArray(c.content) ? c.content.map((x) => x.text || '').join(' ') : String(c.content || '');
+            r.recent.unshift({ ...call, end: at, ok: !c.is_error, error: c.is_error ? text.slice(-400) : null });
+            if (r.recent.length > ROLLOUT_RECENT) r.recent.length = ROLLOUT_RECENT;
+          }
+        }
+      }
+    }
+    return r;
+  }
+
+  pruneTranscripts(used) {
+    for (const f of this.transcripts.keys()) if (!used.has(f)) this.transcripts.delete(f);
+  }
+
   close() {
     if (this.db) { try { this.db.close(); } catch { /* ignore */ } }
     this.db = null;
@@ -1133,9 +1208,10 @@ class AgentMeta {
 
 // Sessions the agents report as live but that never reached the event log (started before the hooks were
 // installed, or Codex hooks not trusted yet). Rebuilt on every scan, never stored.
-function adoptSessions(meta, events, procs) {
+function adoptSessions(meta, events, procs, agentMeta) {
   const out = [];
   const codexRunning = procs.roots.some((r) => r.kind === 'codex');
+  const transcripts = new Set();
   for (const m of meta.values()) {
     if (events.sessions.has(m.id)) continue;
     if (m.kind === 'claude') {
@@ -1143,6 +1219,17 @@ function adoptSessions(meta, events, procs) {
       const s = blankSession(m.id, 'claude');
       Object.assign(s, { cwd: m.cwd || '', agentPid: m.pid, lastTs: m.updatedAt || m.startedAt || 0, idle: m.status !== 'busy', adopted: true });
       if (m.status === 'waiting') s.attention = { level: 'blocked', msg: m.waitingFor || 'waiting for you', t: m.statusUpdatedAt || 0, source: 'status' };
+      // Its transcript gives what the hooks would have: open calls, the last finished ones, the last prompt.
+      const file = agentMeta && claudeTranscript(m.cwd, m.id);
+      const t = file ? agentMeta.readTranscript(file) : null;
+      if (t) {
+        transcripts.add(file);
+        if (t.prompt && !/^\s*</.test(t.prompt)) s.title = t.prompt.replace(/\s+/g, ' ').trim();
+        if (!s.idle) { s.turnStart = t.turnStart; s.turnCalls = t.turnCalls; }
+        // A background command answers at once: its process, not its result, says whether it still runs.
+        for (const c of t.open.values()) if (!s.idle || c.tool === 'AskUserQuestion') s.running.set(c.key, c);
+        s.recent = t.recent.slice(0, cfg().get('recentCount', 8));
+      }
       out.push(s);
     } else if (m.kind === 'codex' && codexRunning && m.cwd && !m.subagent && m.turn && m.rolloutState) {
       // A Codex thread whose hooks do not run (not trusted yet): everything comes from its rollout file. It has no
@@ -1159,6 +1246,7 @@ function adoptSessions(meta, events, procs) {
       out.push(s);
     }
   }
+  if (agentMeta) agentMeta.pruneTranscripts(transcripts);
   return out;
 }
 
@@ -1184,7 +1272,7 @@ async function refreshState(events, provider, agentMeta) {
   provider.procs = await scanProcesses();
   events.reconcile(provider.procs, (r) => provider.procChildrenAll(r));
   events.reconcileState(provider.meta);
-  provider.adopted = adoptSessions(provider.meta, events, provider.procs);
+  provider.adopted = adoptSessions(provider.meta, events, provider.procs, agentMeta);
 }
 
 async function dumpMain() {

@@ -165,5 +165,20 @@ OUT=$(group codex4); check "sub-agent call open" "collaborationsend_message"
 x SubagentStop '{"hook_event_name":"SubagentStop","session_id":"th4","turn_id":"tD","cwd":"/p/codex4","agent_id":"kid","agent_type":"default"}'
 OUT=$(group codex4); checknot "SubagentStop drops its calls" "collaborationsend_message"
 
+# --- 15. Claude session with no hook events: calls, title and failures read from its transcript
+TR=$T/.claude/projects/-p-nohook; mkdir -p $TR
+now=$(date -u +%Y-%m-%dT%H:%M:%S.000Z)
+{ echo '{"type":"user","timestamp":"'$now'","sessionId":"s-nohook","isSidechain":false,"message":{"role":"user","content":"run the build please"}}'
+  echo '{"type":"assistant","timestamp":"'$now'","sessionId":"s-nohook","isSidechain":false,"message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu_r1","name":"Read","input":{"file_path":"/p/nohook/missing.txt"}}]}}'
+  echo '{"type":"user","timestamp":"'$now'","sessionId":"s-nohook","isSidechain":false,"message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_r1","is_error":true,"content":"File does not exist."}]}}'
+  echo '{"type":"api-request-blob","timestamp":"'$now'","message":{"content":[{"type":"tool_use","id":"toolu_r1","name":"Read","input":{"file_path":"/p/nohook/missing.txt"}}]}}'
+  echo '{"type":"assistant","timestamp":"'$now'","sessionId":"s-nohook","isSidechain":false,"message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu_b1","name":"Bash","input":{"command":"make test","description":"Run the suite"}}]}}'
+  echo '{"type":"last-prompt","lastPrompt":"run the build please","sessionId":"s-nohook"}'; } > $TR/s-nohook.jsonl
+OUT=$(group nohook); check "transcript: title from last prompt" "run the build please  [1 running"
+check "transcript: open call running" "Run the suite  [Bash"; checknot "transcript: replayed tool_use not reopened" "missing.txt  [Read"
+OUT=$(group nohook | sed -n '/Recent/,$p'); check "transcript: failed call in Recent" "missing.txt"
+echo '{"type":"user","timestamp":"'$now'","sessionId":"s-nohook","isSidechain":false,"message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_b1","is_error":false,"content":"ok"}]}}' >> $TR/s-nohook.jsonl
+OUT=$(group nohook | sed '/Recent/,$d'); checknot "transcript: answered call closed" "Run the suite  [Bash"
+
 echo "---- $pass passed, $fail failed"
 [ "$fail" -eq 0 ]

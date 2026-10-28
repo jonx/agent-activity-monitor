@@ -9,6 +9,10 @@
   cells), finished commands with their exit code, and a failed turn's error.
   Their processes stay under "Other agent processes": a thread has none of its
   own. Approving the hooks with `/hooks` brings back live calls and processes.
+- Same for Claude Code: a live session with no hook events (started before
+  the hooks were installed, or hooks turned off) is read from its transcript.
+  It shows its open calls, its last finished ones (failures included) and its
+  last prompt, and keeps its process tree, since its pid is known.
 - The scenario tests live in `test/scenarios.sh`.
 - Shorter hook commands: `~/agent-activity-monitor/hooks/log-event.sh PreCompact`
   instead of the full path and a long comment. Claude Code prints this command

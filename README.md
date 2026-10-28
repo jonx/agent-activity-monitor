@@ -56,7 +56,9 @@ fires on its own, and from the process table.
      these details are simply missing.
 
    A session that never sent a hook event (started before the hooks were
-   installed, Codex hooks not trusted yet) is listed from these files too.
+   installed, Codex hooks not trusted yet) is listed from these files too,
+   with its calls read from its transcript (Claude Code,
+   `~/.claude/projects/…/<session>.jsonl`) or rollout file (Codex).
 4. A text mirror of the view is written to `~/.agent-activity/tree.txt`, so an
    agent (or `tail -f`) can read what you see.
 

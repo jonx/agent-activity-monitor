@@ -752,7 +752,8 @@ class Provider {
     const tip = [s.cwd, s.kind === 'codex' && s.title ? `last prompt: ${middleEllipsis(s.title, 200)}` : '', `session ${s.id}`, `${s.kind} pid ${s.agentPid || '?'}`, m.name ? `name ${m.name}` : '',
       m.model ? `model ${m.model}` : '', m.tokens ? `tokens ${m.tokens.toLocaleString()}` : '', m.branch ? `branch ${m.branch}` : '',
       s.permissionMode ? `permissions ${s.permissionMode}` : '', s.effort || m.effort ? `effort ${s.effort || m.effort}` : '',
-      s.adopted ? 'no hook events: state from the agent\'s own files' : '',
+      s.adopted ? (s.kind === 'codex' ? 'no hook events: read from its rollout file (approve the Codex hooks with /hooks for live calls and processes)'
+        : 'no hook events: state from the agent\'s own files') : '',
       s.attention ? `\n${s.attention.msg}` : '', s.failure ? `\n${s.failure.msg}` : ''].filter(Boolean).join('\n');
     // Nothing to show under it: no arrow, no "nothing running" line.
     const root = s.agentPid ? this.procs.byPid.get(s.agentPid) : null;
@@ -880,6 +881,49 @@ function renderTree(provider) {
 // ---------------------------------------------------------------------------
 const ROLLOUT_TAIL = 16 * 1024 * 1024; // first read of a rollout: enough to reach the start of a long turn
 const ROLLOUT_CALLS = 2000;
+const ROLLOUT_RECENT = 20; // finished calls kept per rollout, for a session seen through its rollout only
+// Tool calls as the model makes them, and their outputs: what a session without hooks is running right now.
+const ROLLOUT_RESPONSES = /"type":"(custom_tool_call|function_call|custom_tool_call_output|function_call_output)"/;
+
+// What a rollout tool call is about. Code-mode cells (`exec`) are JavaScript calling tools: show the first
+// shell command, else the first tool called.
+function rolloutCall(p) {
+  const name = p.name || '';
+  let args = p.arguments || p.input || '';
+  if (name === 'exec_command' || name === 'shell') {
+    try { const a = JSON.parse(args); return { tool: 'Bash', summary: String(a.cmd || a.command || name) }; } catch { return { tool: 'Bash', summary: name }; }
+  }
+  if (name !== 'exec') return { tool: name || 'tool', summary: name || 'tool' };
+  const cmd = args.match(/cmd:\s*"((?:[^"\\]|\\.)*)"/);
+  if (cmd) {
+    let c = cmd[1];
+    try { c = JSON.parse('"' + c + '"'); } catch { /* keep it escaped */ }
+    return { tool: 'Bash', summary: c };
+  }
+  const t = args.match(/tools\.([\w$]+)\(/);
+  return { tool: t ? t[1] : 'exec', summary: t ? t[1] : 'code cell' };
+}
+
+// A finished call worth listing under Recent, from a rollout item_completed.
+function rolloutRecent(p, at) {
+  const it = p.item || {};
+  const end = p.completed_at_ms || at;
+  const start = p.started_at_ms || end;
+  const code = it.exit_code != null && it.exit_code !== '' ? Number(it.exit_code) : null;
+  const ok = it.status !== 'failed' && (code == null || code === 0);
+  const base = { tool_use_id: it.id, start, end, ok, exit_code: code };
+  if (it.type === 'CommandExecution') {
+    const c = Array.isArray(it.command) ? it.command[it.command.length - 1] : String(it.command || '');
+    return { ...base, tool: 'Bash', summary: c, command: c, error: ok ? null : String(it.stderr || '').slice(-400) };
+  }
+  if (it.type === 'FileChange') {
+    const files = it.changes && typeof it.changes === 'object' ? Object.keys(it.changes) : [];
+    return { ...base, tool: 'apply_patch', summary: files[0] || 'patch' };
+  }
+  if (it.type === 'McpToolCall') return { ...base, tool: [it.server, it.tool].filter(Boolean).join('__') || 'mcp', summary: it.tool || 'mcp' };
+  if (it.type === 'WebSearch') return { ...base, tool: 'web_search', summary: it.query || 'web search' };
+  return null;
+}
 const ROLLOUT_EVENTS = /"(task_started|task_complete|turn_aborted|mcp_tool_call_end|patch_apply_end|web_search_end|exec_command_end|item_completed)"/;
 
 // A rollout event_msg that records the end of a tool call, as {id, ok, error, exitCode}. Legacy threads write
@@ -1020,7 +1064,7 @@ class AgentMeta {
     for (const [id, m] of out) {
       if (m.subagent && !want.has(id)) continue; // a sub-agent's rollout is only read while it has calls open
       const file = want.has(id) ? want.get(id) || m.rollout : !hooked.has(id) && m.updatedAt > since ? m.rollout : null;
-      if (file) { const r = this.readRollout(file); if (r) { m.turn = r.turn; m.calls = r.ended; } used.add(file); }
+      if (file) { const r = this.readRollout(file); if (r) { m.turn = r.turn; m.calls = r.ended; m.rolloutState = r; } used.add(file); }
     }
     for (const p of this.rollouts.keys()) if (!used.has(p)) this.rollouts.delete(p);
     return out;
@@ -1034,10 +1078,26 @@ class AgentMeta {
       // First read: only the tail. Its first line is probably partial and fails to parse.
       let size = 0;
       try { size = fs.statSync(file).size; } catch { return null; }
-      r = { cursor: { offset: Math.max(0, size - ROLLOUT_TAIL) }, turn: null, ended: new Map() };
+      r = { cursor: { offset: Math.max(0, size - ROLLOUT_TAIL) }, turn: null, ended: new Map(), open: new Map(), recent: [], turnCalls: 0 };
       this.rollouts.set(file, r);
     }
     for (const line of readAppended(file, r.cursor)) {
+      if (line.includes('"response_item"') && ROLLOUT_RESPONSES.test(line)) {
+        if (/"type":"(custom_tool_call|function_call)_output"/.test(line)) {
+          // Outputs can be huge: only their call id is needed, and it comes first.
+          const id = line.match(/"call_id":"([^"]+)"/);
+          if (id) r.open.delete(id[1]);
+          continue;
+        }
+        let j;
+        try { j = JSON.parse(line); } catch { continue; }
+        const p = j.payload || {};
+        if (!p.call_id) continue;
+        r.open.set(p.call_id, { ...rolloutCall(p), tool_use_id: p.call_id, key: p.call_id, start: Date.parse(j.timestamp || '') || Date.now() });
+        if (r.open.size > 50) r.open.delete(r.open.keys().next().value);
+        r.turnCalls += 1;
+        continue;
+      }
       if (!line.includes('"event_msg"') || !ROLLOUT_EVENTS.test(line)) continue;
       let j;
       try { j = JSON.parse(line); } catch { continue; }
@@ -1047,9 +1107,13 @@ class AgentMeta {
       if (end) {
         r.ended.set(end.id, { ...end, at });
         if (r.ended.size > ROLLOUT_CALLS) r.ended.delete(r.ended.keys().next().value);
+        const done = p.type === 'item_completed' ? rolloutRecent(p, at) : null;
+        if (done) { r.recent.unshift(done); if (r.recent.length > ROLLOUT_RECENT) r.recent.length = ROLLOUT_RECENT; }
         continue;
       }
-      if (p.type === 'task_started') r.turn = { id: p.turn_id, status: 'inProgress', at };
+      // A turn that starts or ends leaves no call of the previous one running.
+      if (/^(task_started|task_complete|turn_aborted)$/.test(p.type)) r.open.clear();
+      if (p.type === 'task_started') { r.turn = { id: p.turn_id, status: 'inProgress', at }; r.turnCalls = 0; }
       else if (p.type === 'turn_aborted') r.turn = { id: p.turn_id, status: 'interrupted', at };
       else if (p.type === 'task_complete') {
         const e = p.error;
@@ -1080,10 +1144,18 @@ function adoptSessions(meta, events, procs) {
       Object.assign(s, { cwd: m.cwd || '', agentPid: m.pid, lastTs: m.updatedAt || m.startedAt || 0, idle: m.status !== 'busy', adopted: true });
       if (m.status === 'waiting') s.attention = { level: 'blocked', msg: m.waitingFor || 'waiting for you', t: m.statusUpdatedAt || 0, source: 'status' };
       out.push(s);
-    } else if (m.kind === 'codex' && codexRunning && m.cwd && !m.subagent && m.turn && m.turn.status === 'inProgress') {
-      // A Codex thread has no process of its own (the app-server hosts them all): only a turn in progress says it is live.
+    } else if (m.kind === 'codex' && codexRunning && m.cwd && !m.subagent && m.turn && m.rolloutState) {
+      // A Codex thread whose hooks do not run (not trusted yet): everything comes from its rollout file. It has no
+      // process of its own (the app-server hosts them all), so its commands' processes stay under "Other agent processes".
+      // Listed while recently active (the database query already limits that) or while a turn runs.
+      const r = m.rolloutState;
+      const busy = m.turn.status === 'inProgress';
       const s = blankSession(m.id, 'codex');
-      Object.assign(s, { cwd: m.cwd, lastTs: m.updatedAt || m.turn.at, idle: false, turnStart: m.turn.at, adopted: true });
+      Object.assign(s, { cwd: m.cwd, lastTs: Math.max(m.updatedAt || 0, m.turn.at), idle: !busy, adopted: true,
+        turnStart: busy ? m.turn.at : 0, turnCalls: busy ? r.turnCalls : 0, effort: m.effort || null });
+      if (busy) for (const c of r.open.values()) s.running.set(c.key, { ...c, command: c.tool === 'Bash' ? c.summary : null });
+      s.recent = r.recent.slice(0, cfg().get('recentCount', 8));
+      if (m.turn.status === 'failed') s.failure = { msg: m.turn.error || 'turn failed', t: m.turn.at };
       out.push(s);
     }
   }

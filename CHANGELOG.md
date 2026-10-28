@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- Codex sessions stay visible when their hooks do not run (not trusted yet, or
+  trusted before `install.sh` changed them: Codex then ignores them without
+  saying so). Recently active threads are read from their rollout file: turn
+  state, the call in progress (named by its shell command for code-mode
+  cells), finished commands with their exit code, and a failed turn's error.
+  Their processes stay under "Other agent processes": a thread has none of its
+  own. Approving the hooks with `/hooks` brings back live calls and processes.
+- The scenario tests live in `test/scenarios.sh`.
 - Shorter hook commands: `~/agent-activity-monitor/hooks/log-event.sh PreCompact`
   instead of the full path and a long comment. Claude Code prints this command
   for each hook in its compaction summary and in hook errors. `install.sh` now

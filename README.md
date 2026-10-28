@@ -103,11 +103,20 @@ prints them in its compaction summary and in hook errors. In Codex each hook is
 named "Agent Activity: <event>".
 
 Codex (0.154+) does not run a hook until you have trusted it, and the VS Code
-extension never asks: until then a Codex session only shows up while a turn is
-in progress (from its own files), without its tool calls. Start the Codex TUI once, run `/hooks` and trust the
+extension never asks. A changed hook (after an `install.sh` run that rewrites
+it) is ignored the same way until you trust it again. Meanwhile a recently
+active Codex session is read from its rollout file instead: turn state, the
+call in progress, finished commands with their exit code. Its processes are
+not attributed to it. Start the Codex TUI once, run `/hooks` and trust the
 entries; repeat after an `install.sh` run that changes them. On Codex the
 installer also registers `Interrupt`; `PostToolUseFailure`, `PermissionDenied`,
 `Notification` and `StopFailure` do not exist there.
+
+## Tests
+
+`test/scenarios.sh` drives the real hook script and the extension's text dump
+through scenarios shaped like Claude Code and Codex hook inputs, in a throwaway
+HOME. Set `DUMP_NODE` to run the extension under VS Code's own runtime.
 
 ## Command line
 

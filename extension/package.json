@@ -1,8 +1,8 @@
 {
   "name": "agent-activity-monitor",
   "displayName": "Agent Activity Monitor",
-  "description": "See what Claude Code and Codex are running right now: commands, background jobs, sub-agents and processes, per session and per project.",
-  "version": "0.3.2",
+  "description": "See what Claude Code and Codex are running right now: commands, background jobs, sub-agents and processes, per session and per project. Also shows how much of both plans is left: for that it sends your Claude Code login token to Anthropic's usage endpoint every five minutes (one setting turns it off).",
+  "version": "0.3.3",
   "publisher": "Jkn",
   "author": {
     "name": "John Knipper",
@@ -34,7 +34,9 @@
     "monitor",
     "processes",
     "background jobs",
-    "activity"
+    "activity",
+    "quota",
+    "usage"
   ],
   "categories": [
     "AI",
@@ -87,6 +89,18 @@
         "command": "agentActivity.refresh",
         "title": "Agent Activity: Refresh",
         "icon": "$(refresh)"
+      },
+      {
+        "command": "agentActivity.refreshQuota",
+        "title": "Agent Activity: Read plan quota now"
+      },
+      {
+        "command": "agentActivity.installHooks",
+        "title": "Agent Activity: Install hooks"
+      },
+      {
+        "command": "agentActivity.removeHooks",
+        "title": "Agent Activity: Remove hooks"
       },
       {
         "command": "agentActivity.openLog",
@@ -145,6 +159,14 @@
         {
           "command": "agentActivity.clearLog",
           "when": "view == agentActivity.tree"
+        },
+        {
+          "command": "agentActivity.installHooks",
+          "when": "view == agentActivity.tree"
+        },
+        {
+          "command": "agentActivity.removeHooks",
+          "when": "view == agentActivity.tree"
         }
       ],
       "view/item/context": [
@@ -200,7 +222,12 @@
         "agentActivity.labelChars": {
           "type": "number",
           "default": 42,
-          "description": "Label width in characters at the top level; longer labels are cut in the middle, and each tree level costs about two characters. Tune it to your panel width. 0 = no cutting (VS Code clips at the end)."
+          "description": "Label width in characters at the top level; each tree level costs about two characters. A longer sentence is cut at its end, a longer command or path in the middle. Tune it to your panel width. 0 = no cutting (VS Code clips at the end)."
+        },
+        "agentActivity.quotaMinutes": {
+          "type": "number",
+          "default": 5,
+          "description": "How often to read the plan quota of Claude Code and Codex for the status bar, in minutes. Claude Code's stored login token is sent to Anthropic's usage endpoint, and `codex app-server` is asked for its rate limits; nothing else is contacted. 0 = never read it and hide it."
         }
       }
     },

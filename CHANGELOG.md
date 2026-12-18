@@ -1,7 +1,39 @@
 # Changelog
 
-## Unreleased
+## 0.3.3 - 2026-12-19
 
+- The hooks are installed from the extension: **Agent Activity: Install hooks**
+  copies the hook script to `~/.agent-activity/hooks/log-event.sh` and
+  registers it in `~/.claude/settings.json` and, if Codex is installed,
+  `~/.codex/hooks.json`. Other hooks are kept and a `.bak` is written.
+  **Agent Activity: Remove hooks** undoes it. The extension offers the install
+  once, at its first start, when no hook of ours is registered. A VSIX install
+  no longer needs a clone of the repository; `install.sh` still works.
+- Plan quota of Claude Code and Codex in the status bar: `Claude 84% · Fable
+  72% · Codex 68% left`, what is left of every window. The tooltip gives what
+  is used too, and the reset times. Read every five minutes with the method of
+  [claude-codex-quota](https://github.com/jonx/claude-codex-quota): Claude
+  Code's stored login token is sent to Anthropic's usage endpoint, and `codex
+  app-server` is asked for its rate limits. Shared between VS Code windows
+  through `~/.agent-activity/quota.json`. `agentActivity.quotaMinutes` sets the
+  interval, 0 turns it off. `node extension.js --quota` prints the same rows.
+- A Claude Code session is listed under the title Claude Code generated for
+  it, as Codex threads already were, instead of the last prompt: a "continue"
+  no longer renames it. The last prompt is in the tooltip, and still stands in
+  until there is a title.
+- Clicking a session that lives in another VS Code window opens it there and
+  brings that window forward, instead of opening it in the current window.
+- A running command and its process are one line. The command unfolds to its
+  process tree and carries the pause and kill actions. `Processes` only lists
+  what no running call accounts for.
+- Fixed: a sub-agent was counted twice ("2 running" for one line), once as the
+  Agent call and once as the sub-agent. The session, its project and the status
+  bar now count what the tree lists. The status bar leaves out what is zero.
+- Shorter rows: `2 running · 2m34` instead of `2 running · turn 2m34 · 12
+  calls`, `idle · 13m38 ago` without the tool name, no "this workspace" on the
+  project. What left the row is in the tooltip.
+- A long sentence (title, description) is cut at its end. Commands and paths
+  are still cut in the middle.
 - Codex sessions stay visible when their hooks do not run (not trusted yet, or
   trusted before `install.sh` changed them: Codex then ignores them without
   saying so). Recently active threads are read from their rollout file: turn

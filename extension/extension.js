@@ -2,6 +2,7 @@
 // Two data sources, both fed without the agent's cooperation:
 //   1. ~/.agent-activity/events.jsonl, appended by Claude Code / Codex hooks (tool calls, sub-agents, sessions)
 //   2. `ps`, scanned every few seconds for descendants of every `claude` / `codex` process
+// And, apart from the tree, the plan quota of both in the status bar (see "Plan quota").
 'use strict';
 
 let vscode;
@@ -10,6 +11,7 @@ const fs = require('fs');
 const path = require('path');
 const os = require('os');
 const cp = require('child_process');
+const https = require('https');
 
 // ---------------------------------------------------------------------------
 // Config helpers
@@ -32,6 +34,16 @@ function blankSession(id, kind) {
 function hasForeground(s) {
   for (const r of s.running.values()) if (!r.bg) return true;
   return false;
+}
+function isBlocked(s) {
+  return !!(s.attention && s.attention.level === 'blocked');
+}
+// What a session has in flight, counted as the tree lists it: an Agent call and the sub-agent it started are
+// one line, so one thing. Used by the session, its project and the status bar, which must agree.
+function inFlight(s) {
+  let calls = 0;
+  for (const r of s.running.values()) if (!(r.agentId && s.agents.has(r.agentId))) calls += 1;
+  return { calls, agents: s.agents.size, total: calls + s.agents.size };
 }
 
 // New complete lines of an append-only file since the last call. A line still being written is left for next
@@ -297,10 +309,10 @@ class EventState {
   reconcileClaude(s, m) {
     const at = m.statusUpdatedAt || 0;
     if (m.status === 'waiting') {
-      if (!(s.attention && s.attention.level === 'blocked')) s.attention = { level: 'blocked', msg: m.waitingFor || 'waiting for you', t: at, source: 'status' };
+      if (!isBlocked(s)) s.attention = { level: 'blocked', msg: m.waitingFor || 'waiting for you', t: at, source: 'status' };
     } else if (s.attention && s.attention.source === 'status') s.attention = null;
     // Idle since after our last event (ts has one-second resolution): whatever we think still runs in the foreground is over.
-    const stale = !s.idle || s.compacting || hasForeground(s) || (s.attention && s.attention.level === 'blocked');
+    const stale = !s.idle || s.compacting || hasForeground(s) || isBlocked(s);
     if (m.status === 'idle' && at > s.lastTs + 2000 && stale) this.finishTurn(s);
   }
 
@@ -321,7 +333,7 @@ class EventState {
     // Not our turn (an older one): the rollout has not caught up with the prompt yet.
     if (s.turnId ? turn.id !== s.turnId : turn.at < s.turnStart) return;
     if (turn.status === 'failed' && !s.failure) s.failure = { msg: turn.error || 'turn failed', t: turn.at };
-    if (!s.idle || s.compacting || hasForeground(s) || (s.attention && s.attention.level === 'blocked')) this.finishTurn(s);
+    if (!s.idle || s.compacting || hasForeground(s) || isBlocked(s)) this.finishTurn(s);
   }
 
   // Read only what was appended since last time. On truncation, start over.
@@ -406,13 +418,18 @@ function compactCommand(command, max = 160) {
   return middleEllipsis(c, max);
 }
 
-// Labels are cut in the middle to a character budget, because VS Code only ever clips at the end and an
-// extension cannot know the panel width. `agentActivity.labelChars` is that budget at the top level;
-// each indentation level costs about two characters. 0 disables it (VS Code clips at the end).
-function fit(text, depth = 0) {
+// Labels are cut to a character budget, because an extension cannot know the panel width.
+// `agentActivity.labelChars` is that budget at the top level; each indentation level costs about two
+// characters. 0 disables it (VS Code clips at the end). A sentence (a title, a description) is cut at its end.
+// A command, a path or any single word is cut in the middle: its end says which one it is.
+function fit(text, depth = 0, command = false) {
   const budget = cfg().get('labelChars', 42);
   if (!budget) return text;
-  return middleEllipsis(text, Math.max(16, budget - 2 * depth));
+  const max = Math.max(16, budget - 2 * depth);
+  return command || !/\s/.test(text) ? middleEllipsis(text, max) : endEllipsis(text, max);
+}
+function endEllipsis(text, max) {
+  return text.length <= max ? text : text.slice(0, max - 1).trimEnd() + '…';
 }
 
 // "cargo test --offline -p afsplus-check …matrix_clone --nocapture": keep both ends, cut the middle.
@@ -526,7 +543,7 @@ function scanProcesses() {
       const byPid = new Map();
       const children = new Map();
       for (const r of rows) {
-        if (!r.pid) continue;
+        if (!r.pid || quotaProbes.has(r.pid)) continue; // not the codex we start to read the quota
         const p = { ...r, kids: [] };
         byPid.set(p.pid, p);
         if (!children.has(p.ppid)) children.set(p.ppid, []);
@@ -570,10 +587,15 @@ function isDescribed(ev) {
   return !!ev.summary && !(ev.command && normCmd(ev.command).startsWith(normCmd(ev.summary)));
 }
 
+// A call shown by its command text, for want of a description.
+function isCommandText(ev) {
+  return !!ev.command && !isDescribed(ev);
+}
+
 // File tools: show only the file name; undescribed commands: compacted; everything else: as logged.
 function shortSummary(ev) {
   const sum = ev.summary || '';
-  if (ev.command && !isDescribed(ev)) return compactCommand(ev.command);
+  if (isCommandText(ev)) return compactCommand(ev.command);
   if (['Read', 'Edit', 'Write', 'NotebookEdit', 'Glob', 'Grep'].includes(ev.tool) && sum.startsWith('/')) return sum.split('/').pop();
   return sum || ev.tool || '';
 }
@@ -655,6 +677,21 @@ class Provider {
     return null;
   }
 
+  // The processes under a session's agent, each paired with the running call that started it: such a call and
+  // its process are one line in the tree. `rest` are the processes no running call accounts for.
+  sessionProcs(s) {
+    const root = s.agentPid ? this.procs.byPid.get(s.agentPid) : null;
+    const procs = root ? this.procChildren(root) : [];
+    const byCall = new Map();
+    const claimed = new Set();
+    // Oldest call first, so it keeps its process when a newer one has the same command text.
+    for (const r of s.running.values()) {
+      const p = procs.find((q) => q.pid === r.pid && !claimed.has(q.pid)) || matchProcess(r, procs, claimed);
+      if (p) { claimed.add(p.pid); byCall.set(r, p); }
+    }
+    return { byCall, rest: procs.filter((p) => !claimed.has(p.pid)) };
+  }
+
   procChildren(root) {
     const out = [];
     for (const k of root.kids) {
@@ -688,16 +725,16 @@ class Provider {
     const here = currentWorkspaceRoots();
     const entries = [...byProject].sort((a, b) => Number(isCurrent(b[0], here)) - Number(isCurrent(a[0], here)));
     for (const [cwd, list] of entries) {
-      const running = list.reduce((n, s) => n + s.running.size + s.agents.size, 0);
-      const blocked = list.filter((s) => s.attention && s.attention.level === 'blocked').length;
-      list.sort((a, b) => Number(!!(b.attention && b.attention.level === 'blocked')) - Number(!!(a.attention && a.attention.level === 'blocked')) || b.lastTs - a.lastTs);
+      const running = list.reduce((n, s) => n + inFlight(s).total, 0);
+      const blocked = list.filter(isBlocked).length;
+      list.sort((a, b) => Number(isBlocked(b)) - Number(isBlocked(a)) || b.lastTs - a.lastTs);
       const items = list.map((s) => this.sessionNode(s));
       const current = isCurrent(cwd, here);
       const color = blocked ? COLOR.attention() : running ? COLOR.working() : current ? COLOR.working() : COLOR.idle();
       nodes.push(new Node(path.basename(cwd) || cwd, vscode.TreeItemCollapsibleState.Expanded, {
         kind: 'group', items, id: `project:${cwd}`,
-        description: `${current ? 'this workspace · ' : ''}${list.length} session${list.length > 1 ? 's' : ''}${running ? ' · ' + running + ' running' : ''}${blocked ? ' · ' + blocked + ' needs you' : ''}`,
-        tooltip: cwd,
+        description: `${list.length} session${list.length > 1 ? 's' : ''}${running ? ' · ' + running + ' running' : ''}${blocked ? ' · ' + blocked + ' needs you' : ''}`,
+        tooltip: current ? `${cwd}\nthis workspace` : cwd,
         iconPath: new vscode.ThemeIcon(blocked ? 'bell' : running ? 'sync~spin' : current ? 'folder-active' : 'folder', color),
       }));
     }
@@ -713,7 +750,7 @@ class Provider {
     if (!nodes.length) {
       nodes.push(new Node('Nothing running', vscode.TreeItemCollapsibleState.None, {
         kind: 'leaf', id: 'empty',
-        description: fs.existsSync(logPath()) ? '' : 'no event log yet — hooks are not active',
+        description: fs.existsSync(logPath()) ? '' : 'no event log yet: run "Agent Activity: Install hooks"',
         iconPath: new vscode.ThemeIcon('check'),
       }));
     }
@@ -728,16 +765,19 @@ class Provider {
   }
 
   sessionNode(s) {
-    const running = s.running.size + s.agents.size;
+    const running = inFlight(s).total;
     const meta = this.meta.get(s.id);
-    // Claude Code names a session "<project>-<xx>"; under the project node the project part is noise.
+    // Until it has a title, Claude Code names a session "<project>-<xx>"; under the project node the project part is noise.
     const dir = path.basename(s.cwd || '');
-    const name = meta && meta.name ? (dir && meta.name.startsWith(dir + '-') ? `session ${meta.name.slice(dir.length + 1)}` : meta.name) : '';
-    // Codex threads carry a name the user sees in the chat panel: show it instead of the last prompt.
-    const title = s.kind === 'codex' && name ? name : s.title ? middleEllipsis(s.title, 200) : name || `session ${s.id.slice(0, 6)}`;
+    const placeholder = !!(meta && meta.name && dir && meta.name.startsWith(dir + '-') && !/\s/.test(meta.name));
+    const name = meta && meta.name ? (placeholder ? `session ${meta.name.slice(dir.length + 1)}` : meta.name) : '';
+    // The title the agent gave the session is the one its own panel shows, and it stays put. The last prompt
+    // changes with every "continue": it only stands in until there is a title, and is in the tooltip.
+    const prompt = s.title ? endEllipsis(s.title, 240) : ''; // a transcript's prompt has no length limit
+    const title = name && !placeholder ? name : prompt || name || `session ${s.id.slice(0, 6)}`;
     const now = Date.now();
     let state, icon, color;
-    if (s.attention && s.attention.level === 'blocked') { state = `needs you: ${s.attention.msg}`; icon = 'bell'; color = COLOR.attention(); }
+    if (isBlocked(s)) { state = `needs you: ${s.attention.msg}`; icon = 'bell'; color = COLOR.attention(); }
     else if (s.failure && s.idle && !s.ended) { state = `stopped: ${middleEllipsis(s.failure.msg, 60)}`; icon = 'error'; color = COLOR.error(); }
     else if (s.ended) { state = 'ended'; icon = 'circle-outline'; color = COLOR.idle(); }
     else if (!s.alive) { state = 'no process'; icon = 'circle-outline'; color = COLOR.idle(); }
@@ -745,11 +785,14 @@ class Provider {
     else if (running) { state = `${running} running`; icon = 'sync~spin'; color = agentColor(s.kind); }
     else if (s.idle || (meta && meta.status === 'idle')) { state = s.attention ? 'waiting for you' : 'idle'; icon = 'zzz'; color = agentColor(s.kind); }
     else { state = 'thinking'; icon = 'sync~spin'; color = agentColor(s.kind); }
-    const turn = !s.idle && !s.ended && s.turnStart ? ` · turn ${ago(now - s.turnStart)} · ${s.turnCalls} calls` : '';
+    // The row says how long; how many calls and which one was last are in the tooltip.
+    const inTurn = !s.idle && !s.ended && s.turnStart;
+    const turn = inTurn ? ` · ${ago(now - s.turnStart)}` : '';
     const last = s.recent[0];
-    const lastHint = last && !s.ended && !turn ? ` · ${last.tool} ${ago(now - last.end)} ago` : '';
+    const lastHint = last && !s.ended && !turn ? ` · ${ago(now - last.end)} ago` : '';
     const m = meta || {};
-    const tip = [s.cwd, s.kind === 'codex' && s.title ? `last prompt: ${middleEllipsis(s.title, 200)}` : '', `session ${s.id}`, `${s.kind} pid ${s.agentPid || '?'}`, m.name ? `name ${m.name}` : '',
+    const tip = [s.cwd, prompt ? `last prompt: ${prompt}` : '', inTurn ? `turn ${ago(now - s.turnStart)} · ${s.turnCalls} calls` : '',
+      last && !s.ended ? `last call: ${last.tool} ${ago(now - last.end)} ago` : '', `session ${s.id}`, `${s.kind} pid ${s.agentPid || '?'}`, m.name ? `name ${m.name}` : '',
       m.model ? `model ${m.model}` : '', m.tokens ? `tokens ${m.tokens.toLocaleString()}` : '', m.branch ? `branch ${m.branch}` : '',
       s.permissionMode ? `permissions ${s.permissionMode}` : '', s.effort || m.effort ? `effort ${s.effort || m.effort}` : '',
       s.adopted ? (s.kind === 'codex' ? 'no hook events: read from its rollout file (approve the Codex hooks with /hooks for live calls and processes)'
@@ -758,7 +801,7 @@ class Provider {
     // Nothing to show under it: no arrow, no "nothing running" line.
     const root = s.agentPid ? this.procs.byPid.get(s.agentPid) : null;
     const empty = !running && !s.recent.length && !(root && this.procChildren(root).length);
-    return new Node(fit(title, 1), empty ? vscode.TreeItemCollapsibleState.None : running || (s.attention && s.attention.level === 'blocked') ? vscode.TreeItemCollapsibleState.Expanded : vscode.TreeItemCollapsibleState.Collapsed, {
+    return new Node(fit(title, 1), empty ? vscode.TreeItemCollapsibleState.None : running || isBlocked(s) ? vscode.TreeItemCollapsibleState.Expanded : vscode.TreeItemCollapsibleState.Collapsed, {
       kind: 'session', s, id: `session:${s.id}`,
       description: `${state}${turn}${lastHint}`,
       tooltip: tip,
@@ -768,15 +811,21 @@ class Provider {
     });
   }
 
-  callNode(r, now, base) {
+  // A running call. With its process `p` (see sessionProcs) it is that process too: what runs under it, its CPU,
+  // and the pause and kill actions.
+  callNode(r, now, base, p) {
     const isBg = !!r.bg;
     const icon = r.tool === 'Bash' ? 'terminal' : r.tool === 'Agent' ? 'hubot' : r.tool === 'Workflow' ? 'type-hierarchy' : r.tool === 'AskUserQuestion' ? 'question' : 'tools';
-    return new Node(fit(shortSummary(r), base.includes('/agent:') ? 3 : 2), vscode.TreeItemCollapsibleState.None, {
-      kind: 'leaf', ev: r, id: `${base}/call:${r.key || r.tool_use_id || r.start}`,
-      description: `${r.tool}${isBg ? ' bg' + (r.pid ? ' pid ' + r.pid : '') : ''} ${ago(now - r.start)}`,
-      tooltip: `${r.tool}\n${r.summary}\nstarted ${new Date(r.start).toLocaleTimeString()}${r.command ? '\n\n' + r.command : ''}`,
-      iconPath: new vscode.ThemeIcon(icon, isBg ? COLOR.background() : COLOR.working()),
-      contextValue: 'tool',
+    const kids = p ? this.procChildren(p) : [];
+    const paused = !!p && this.paused.has(p.pid);
+    const leaf = p ? leafProgram(p) : '';
+    const live = p ? `${leaf ? ' → ' + leaf : ''}${cpuOf(p) >= 1 ? ' ' + Math.round(cpuOf(p)) + '%' : ''}` : '';
+    return new Node(fit(shortSummary(r), base.includes('/agent:') ? 3 : 2, isCommandText(r)), kids.length ? vscode.TreeItemCollapsibleState.Collapsed : vscode.TreeItemCollapsibleState.None, {
+      kind: p ? 'process' : 'leaf', p, ev: r, id: `${base}/call:${r.key || r.tool_use_id || r.start}`,
+      description: `${paused ? 'PAUSED · ' : ''}${r.tool}${isBg ? ' bg' + (r.pid ? ' pid ' + r.pid : '') : ''} ${ago(now - r.start)}${live ? ' ·' + live : ''}`,
+      tooltip: `${r.tool}\n${r.summary}\nstarted ${new Date(r.start).toLocaleTimeString()}${r.command ? '\n\n' + r.command : ''}${p ? `\n\npid ${p.pid}  ppid ${p.ppid}  elapsed ${p.etime}` : ''}`,
+      iconPath: new vscode.ThemeIcon(paused ? 'debug-pause' : icon, paused ? COLOR.denied() : isBg ? COLOR.background() : COLOR.working()),
+      contextValue: !p ? 'tool' : paused ? 'pausedProcess' : IS_WINDOWS ? 'processNoPause' : 'process',
       command: { command: 'agentActivity.openItem', title: 'Open', arguments: [r] },
     });
   }
@@ -786,25 +835,25 @@ class Provider {
     const out = [];
     // Direct calls (not made by a sub-agent, and not the Agent call that a sub-agent node already represents).
     const base = `session:${s.id}`;
+    const { byCall, rest: procs } = this.sessionProcs(s);
     for (const r of s.running.values()) {
       if ((r.agent_id && s.agents.has(r.agent_id)) || (r.agentId && s.agents.has(r.agentId))) continue;
-      out.push(this.callNode(r, now, base));
+      out.push(this.callNode(r, now, base, byCall.get(r)));
     }
     for (const [id, a] of s.agents) {
       const calls = [...s.running.values()].filter((r) => r.agent_id === id);
       // Codex names its sub-agents ("Laplace"); the nickname stands in when no Agent call gave a task.
       const am = this.meta.get(id) || {};
       const nick = am.nickname ? `${am.nickname}${am.role ? ' (' + am.role + ')' : ''}` : '';
-      const label = a.task ? middleEllipsis(a.task.replace(/\s*\[[^\]]*\]$/, ''), 160) : nick || `agent ${a.agent_type || ''}`.trim();
+      const label = a.task ? a.task.replace(/\s*\[[^\]]*\]$/, '') : nick || `agent ${a.agent_type || ''}`.trim();
       out.push(new Node(fit(label, 2), calls.length ? vscode.TreeItemCollapsibleState.Expanded : vscode.TreeItemCollapsibleState.None, {
-        kind: 'group', id: `${base}/agent:${id}`, items: calls.map((r) => this.callNode(r, now, `${base}/agent:${id}`)),
+        kind: 'group', id: `${base}/agent:${id}`, items: calls.map((r) => this.callNode(r, now, `${base}/agent:${id}`, byCall.get(r))),
         description: `${a.agent_type || 'sub-agent'} ${ago(now - a.start)}${calls.length ? ' · ' + calls.length + ' running' : ''}`,
         tooltip: `sub-agent ${a.agent_id || ''}\n${a.agent_type || ''}\n${a.task || ''}`,
         iconPath: new vscode.ThemeIcon('hubot', COLOR.working()),
       }));
     }
-    const root = s.agentPid ? this.procs.byPid.get(s.agentPid) : null;
-    const procs = root ? this.procChildren(root) : [];
+    // Processes no running call accounts for: left by a finished call, or started outside a call.
     if (procs.length) {
       out.push(new Node('Processes', vscode.TreeItemCollapsibleState.Expanded, {
         kind: 'group', id: `${base}/procs`, items: procs.map((p) => this.procNode(p, base)),
@@ -818,7 +867,7 @@ class Provider {
         items: s.recent.map((r) => {
           const status = r.denied ? 'denied' : r.lost ? 'no result' : !r.ok ? (r.exit_code != null ? `exit ${r.exit_code}` : r.interrupted ? 'interrupted' : 'failed') : '';
           const tag = `${r.tool}${r.background ? ' bg' : ''}${r.agent_id ? ' agent' : ''}`;
-          return new Node(fit(shortSummary(r), 3), vscode.TreeItemCollapsibleState.None, {
+          return new Node(fit(shortSummary(r), 3, isCommandText(r)), vscode.TreeItemCollapsibleState.None, {
             kind: 'leaf', ev: r, id: `${base}/recent:${r.tool_use_id || r.end}`,
             description: `${status ? status + ' · ' : ''}${tag} ${ago(r.end - r.start)} · ${new Date(r.end).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`,
             tooltip: r.denied ? `PERMISSION DENIED\n${r.summary}` : r.error ? `${r.tool} ${status}\n${r.summary}\n\n${r.error}` : `${r.tool}\n${r.summary}${r.command ? '\n\n' + r.command : ''}`,
@@ -843,9 +892,10 @@ class Provider {
     const rk = rootKind(p.command);
     const paused = this.paused.has(p.pid);
     const call = rk ? null : this.callFor(p);
-    const label = rk ? `${rk}${/app-server/.test(p.command) ? ' app-server' : ''}` : call && isDescribed(call) ? call.summary : compactCommand(p.command);
+    const described = !rk && call && isDescribed(call);
+    const label = rk ? `${rk}${/app-server/.test(p.command) ? ' app-server' : ''}` : described ? call.summary : compactCommand(p.command);
     const depth = 3 + (base.match(/\/pid:/g) || []).length;
-    return new Node(fit(label, depth), kids.length ? vscode.TreeItemCollapsibleState.Collapsed : vscode.TreeItemCollapsibleState.None, {
+    return new Node(fit(label, depth, !described), kids.length ? vscode.TreeItemCollapsibleState.Collapsed : vscode.TreeItemCollapsibleState.None, {
       kind: 'process', p, id: `${base}/pid:${p.pid}`,
       description: `${paused ? 'PAUSED · ' : ''}${rk ? 'pid ' + p.pid + ' · ' : ''}${call && call.bg ? 'bg · ' : ''}${leaf ? '→ ' + leaf + ' ' : ''}${cpuLabel(p)}${shortEtime(p.etime)}`,
       tooltip: `${cmd}\n\npid ${p.pid}  ppid ${p.ppid}  elapsed ${p.etime}`,
@@ -853,6 +903,22 @@ class Provider {
       contextValue: rk ? 'agentProcess' : paused ? 'pausedProcess' : IS_WINDOWS ? 'processNoPause' : 'process',
     });
   }
+}
+
+// The status bar line, counted as the tree lists things: a call and its process are one command, and only the
+// processes no call accounts for are "proc".
+function statusSummary(provider) {
+  let cmds = 0, agents = 0, procs = 0, blocked = 0;
+  for (const s of provider.liveSessions()) {
+    const f = inFlight(s);
+    cmds += f.calls;
+    agents += f.agents;
+    if (isBlocked(s)) blocked += 1;
+    procs += provider.sessionProcs(s).rest.length;
+  }
+  const parts = [[cmds, 'cmd'], [agents, 'agent'], [procs, 'proc']].filter(([n]) => n).map(([n, w]) => `${n} ${w}`);
+  const text = blocked ? `Agents: ${blocked} need${blocked > 1 ? '' : 's'} you` : parts.length ? `Agents: ${parts.join(' · ')}` : 'Agents: idle';
+  return { text, blocked: blocked > 0, busy: parts.length > 0 };
 }
 
 // ---------------------------------------------------------------------------
@@ -1009,7 +1075,7 @@ class AgentMeta {
           const j = JSON.parse(fs.readFileSync(file, 'utf8'));
           cached = { mtimeMs: st.mtimeMs, meta: j && j.sessionId ? {
             kind: 'claude', id: j.sessionId, name: j.name, status: j.status, waitingFor: j.waitingFor, statusUpdatedAt: j.statusUpdatedAt,
-            pid: j.pid, cwd: j.cwd, startedAt: j.startedAt, updatedAt: j.updatedAt, sessionKind: j.kind, version: j.version } : null };
+            pid: j.pid, cwd: j.cwd, startedAt: j.startedAt, updatedAt: j.updatedAt, sessionKind: j.kind, version: j.version, entrypoint: j.entrypoint } : null };
           this.claudeFiles.set(f, cached);
         }
       } catch { continue; /* partial write: keep the previous read, try again next time */ }
@@ -1070,7 +1136,7 @@ class AgentMeta {
       const generated = r.title && r.title !== r.first_user_message ? r.title : '';
       out.set(r.id, { kind: 'codex', id: r.id, name: r.name || this.indexNames.get(r.id) || generated, model: r.model, tokens: r.tokens_used,
         branch: r.git_branch, nickname: r.agent_nickname, role: r.agent_role, effort: r.reasoning_effort, cwd: r.cwd,
-        rollout: r.rollout_path, updatedAt: r.updated_at_ms, subagent: /"subagent"/.test(r.source || '') });
+        rollout: r.rollout_path, updatedAt: r.updated_at_ms, subagent: /"subagent"/.test(r.source || ''), entrypoint: r.source });
     }
     for (const [id, name] of this.indexNames) if (!out.has(id)) out.set(id, { kind: 'codex', id, name });
     for (const x of ids) if (!out.has(x.id)) out.set(x.id, { kind: 'codex', id: x.id }); // no database: the hooks' rollout path still works
@@ -1282,7 +1348,354 @@ async function dumpMain() {
   const agentMeta = new AgentMeta();
   await refreshState(events, provider, agentMeta);
   agentMeta.close();
-  process.stdout.write(renderTree(provider));
+  // --status: the status bar line instead of the tree.
+  process.stdout.write(process.argv.includes('--status') ? statusSummary(provider).text + '\n' : renderTree(provider));
+}
+
+// ---------------------------------------------------------------------------
+// Hooks. The package carries hooks/log-event.sh, and "Agent Activity: Install hooks" registers it for Claude Code
+// (~/.claude/settings.json) and Codex (~/.codex/hooks.json) with the entries install.sh writes: keep the two in
+// step. The script is copied to ~/.agent-activity/hooks/: that path does not change with the extension's
+// version, so the registered commands, and Codex's trust in them, survive an update.
+// ---------------------------------------------------------------------------
+const HOOK_EVENTS = ['PreToolUse', 'PostToolUse', 'PostToolUseFailure', 'PermissionRequest', 'PermissionDenied', 'Notification', 'PreCompact',
+  'PostCompact', 'SubagentStart', 'SubagentStop', 'SessionStart', 'SessionEnd', 'UserPromptSubmit', 'Stop', 'StopFailure'];
+// Codex has no PostToolUseFailure / PermissionDenied / Notification / StopFailure; it has Interrupt instead.
+const CODEX_EVENTS = HOOK_EVENTS.filter((e) => !['PostToolUseFailure', 'PermissionDenied', 'Notification', 'StopFailure'].includes(e)).concat('Interrupt');
+// What the agents print for a hook (compaction summary, errors): short, and ~ for the home folder (they run it through a shell).
+const HOOK_COMMAND = '~/.agent-activity/hooks/log-event.sh';
+const bundledHook = () => path.join(__dirname, 'hooks', 'log-event.sh');
+const installedHook = () => path.join(os.homedir(), '.agent-activity', 'hooks', 'log-event.sh');
+const hookFiles = () => ({ claude: path.join(os.homedir(), '.claude', 'settings.json'), codex: path.join(os.homedir(), '.codex', 'hooks.json') });
+// An entry of ours, whichever copy of the script it points to (this one, or a clone's through install.sh).
+const isOurHook = (entry) => !!entry && Array.isArray(entry.hooks) && entry.hooks.some((h) => /log-event\.sh /.test(String(h && h.command)));
+
+// Rewrites the hooks of one settings file: our entries are replaced by entryFor(event), or removed without it.
+// Every other hook is kept, and a backup is written next to the file. A file that is not JSON is left untouched.
+function rewriteHooks(file, events, entryFor) {
+  let j = {};
+  let mode = null;
+  try {
+    j = JSON.parse(fs.readFileSync(file, 'utf8'));
+    mode = fs.statSync(file).mode;
+  } catch (e) {
+    if (e.code !== 'ENOENT') throw new Error(`${file} cannot be read as JSON: left untouched`);
+    if (!entryFor) return; // nothing to remove
+  }
+  if (!j || typeof j !== 'object' || Array.isArray(j)) throw new Error(`${file} is not a JSON object: left untouched`);
+  if (mode != null) fs.copyFileSync(file, file + '.bak');
+  const hooks = j.hooks && typeof j.hooks === 'object' && !Array.isArray(j.hooks) ? j.hooks : {};
+  const others = (ev) => (Array.isArray(hooks[ev]) ? hooks[ev] : []).filter((x) => !isOurHook(x));
+  if (entryFor) for (const ev of events) hooks[ev] = others(ev).concat(entryFor(ev));
+  else for (const ev of Object.keys(hooks)) { hooks[ev] = others(ev); if (!hooks[ev].length) delete hooks[ev]; }
+  if (Object.keys(hooks).length) j.hooks = hooks; else delete j.hooks;
+  const tmp = file + '.tmp';
+  fs.writeFileSync(tmp, JSON.stringify(j, null, 2) + '\n', mode != null ? { mode } : undefined);
+  fs.renameSync(tmp, file);
+}
+
+// Which agents have our hooks: true, false, or null when the agent's folder does not exist (not installed).
+function hooksRegistered() {
+  const out = {};
+  for (const [agent, file] of Object.entries(hookFiles())) {
+    if (!fs.existsSync(path.dirname(file))) { out[agent] = null; continue; }
+    try { out[agent] = Object.values(JSON.parse(fs.readFileSync(file, 'utf8')).hooks || {}).some((list) => Array.isArray(list) && list.some(isOurHook)); } catch { out[agent] = false; }
+  }
+  return out;
+}
+
+// Copies the script and registers it for the agents present. Returns their names.
+function installHooks() {
+  const dest = installedHook();
+  fs.mkdirSync(path.dirname(dest), { recursive: true });
+  fs.copyFileSync(bundledHook(), dest);
+  fs.chmodSync(dest, 0o755);
+  const files = hookFiles();
+  const done = [];
+  if (fs.existsSync(path.dirname(files.claude))) {
+    rewriteHooks(files.claude, HOOK_EVENTS, (ev) => ({ hooks: [{ type: 'command', command: `${HOOK_COMMAND} ${ev}`, async: true, timeout: 10 }] }));
+    done.push('Claude Code');
+  }
+  if (fs.existsSync(path.dirname(files.codex))) {
+    // statusMessage is the name Codex shows for a hook when it asks you to trust it, and in /hooks.
+    rewriteHooks(files.codex, CODEX_EVENTS, (ev) => ({ hooks: [{ type: 'command', command: `${HOOK_COMMAND} ${ev} codex`, statusMessage: `Agent Activity: ${ev}`,
+      async: ev !== 'SessionEnd', timeout: ev === 'SessionEnd' || ev === 'Interrupt' ? 3 : 10 }] }));
+    done.push('Codex');
+  }
+  return done;
+}
+
+// Takes our entries out of both files and deletes the copied script. The event log stays.
+function removeHooks() {
+  const files = hookFiles();
+  rewriteHooks(files.claude, [], null);
+  rewriteHooks(files.codex, [], null);
+  try { fs.rmSync(path.dirname(installedHook()), { recursive: true, force: true }); } catch { /* not there */ }
+}
+
+// The copied script follows the extension: a new version of the package brings its own.
+function refreshInstalledHook() {
+  try {
+    const dest = installedHook();
+    if (!fs.existsSync(dest) || fs.readFileSync(dest).equals(fs.readFileSync(bundledHook()))) return;
+    fs.copyFileSync(bundledHook(), dest);
+    fs.chmodSync(dest, 0o755);
+  } catch { /* the registered script keeps working as it is */ }
+}
+
+// The hook script is bash and jq: without jq it logs nothing.
+function hasJq() {
+  try { cp.execFileSync('jq', ['--version'], { stdio: 'ignore', timeout: 5000, windowsHide: true }); return true; } catch { return false; }
+}
+
+// `node extension.js --install-hooks | --remove-hooks`
+function hooksMain() {
+  try {
+    if (process.argv.includes('--remove-hooks')) { removeHooks(); process.stdout.write('hooks removed\n'); return; }
+    const done = installHooks();
+    process.stdout.write(done.length ? `hooks installed for ${done.join(' and ')}${hasJq() ? '' : ' (jq not found: the hook script needs it)'}\n` : 'neither ~/.claude nor ~/.codex exists: nothing to register\n');
+  } catch (e) { process.stderr.write(`hooks: ${e.message}\n`); process.exitCode = 1; }
+}
+
+// ---------------------------------------------------------------------------
+// Plan quota: how much of the Claude Code and Codex plans is left, read as github.com/jonx/claude-codex-quota does.
+//   Claude Code: the OAuth token it stored at login (macOS keychain item "Claude Code-credentials", else
+//     ~/.claude/.credentials.json) is sent to one endpoint of Anthropic, the one behind its "Account and usage"
+//     panel. Not documented: a change there costs the figure, nothing else.
+//   Codex: `codex app-server` is started, asked for account/rateLimits/read over stdio (its documented
+//     protocol; no message goes to a model) and stopped.
+// The token goes nowhere else and is never logged or stored. What leaves these functions is rows of
+// {tool, window, used, left, resetsAt}: windows are named 5h, weekly, weekly-<model>; percent; ms since the epoch.
+// ---------------------------------------------------------------------------
+const CLAUDE_USAGE_URL = 'https://api.anthropic.com/api/oauth/usage';
+const QUOTA_TOOLS = ['claude', 'codex'];
+const QUOTA_TIMEOUT = 20000;
+const QUOTA_LOW = 20; // percent left under which the status bar item turns to its warning color
+const quotaProbes = new Set(); // pids of the codex processes started here: the process scan leaves them out
+
+function quotaRow(tool, window, used, resetsAt) {
+  const u = Math.max(0, Math.min(100, Number(used) || 0));
+  return { tool, window, used: Math.round(u * 10) / 10, left: Math.round((100 - u) * 10) / 10, resetsAt: resetsAt || null };
+}
+
+// Rows from the answer of the usage endpoint.
+function claudeRows(data) {
+  const rows = [];
+  const pick = (precise, plain) => (precise != null ? precise : plain);
+  for (const [key, window] of [['five_hour', '5h'], ['seven_day', 'weekly'], ['seven_day_opus', 'weekly-opus'], ['seven_day_sonnet', 'weekly-sonnet']]) {
+    const e = data && data[key];
+    if (e && e.utilization != null) rows.push(quotaRow('claude', window, pick(e.utilization_precise, e.utilization), Date.parse(e.resets_at || '')));
+  }
+  const seen = new Set(rows.map((r) => r.window));
+  for (const l of (data && Array.isArray(data.limits) ? data.limits : [])) { // per-model limits, e.g. Fable
+    const model = l && l.scope && l.scope.model && l.scope.model.display_name;
+    if (!model || l.percent == null) continue;
+    const window = `${l.group || 'limit'}-${String(model).toLowerCase()}`;
+    if (seen.has(window)) continue;
+    seen.add(window);
+    rows.push(quotaRow('claude', window, pick(l.percent_precise, l.percent), Date.parse(l.resets_at || '')));
+  }
+  return rows;
+}
+
+// The OAuth token Claude Code stored at login. Never logged.
+function claudeToken() {
+  return new Promise((resolve, reject) => {
+    const fromFile = () => {
+      try { return fs.readFileSync(path.join(process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude'), '.credentials.json'), 'utf8'); } catch { return ''; }
+    };
+    const pick = (blobs) => {
+      for (const b of blobs) {
+        try { const t = JSON.parse(b).claudeAiOauth.accessToken; if (t) return resolve(t); } catch { /* try the next one */ }
+      }
+      reject(new Error('no Claude Code login found (run `claude` and sign in)'));
+    };
+    if (process.platform !== 'darwin') return pick([fromFile()]);
+    cp.execFile('security', ['find-generic-password', '-s', 'Claude Code-credentials', '-w'], { timeout: QUOTA_TIMEOUT }, (_err, stdout) => pick([stdout || '', fromFile()]));
+  });
+}
+
+function claudeQuota() {
+  return claudeToken().then((token) => new Promise((resolve, reject) => {
+    const headers = { Authorization: 'Bearer ' + token, 'anthropic-beta': 'oauth-2025-04-20', 'User-Agent': 'agent-activity-monitor' };
+    const req = https.get(CLAUDE_USAGE_URL, { headers, timeout: QUOTA_TIMEOUT }, (res) => {
+      let body = '';
+      res.setEncoding('utf8');
+      res.on('data', (d) => { body += d; });
+      res.on('end', () => {
+        if (res.statusCode !== 200) {
+          return reject(new Error(`Anthropic answered HTTP ${res.statusCode}${res.statusCode === 401 ? ' (login expired: start `claude` once to refresh it)' : ''}`));
+        }
+        try { resolve(claudeRows(JSON.parse(body))); } catch { reject(new Error('Anthropic sent an answer that cannot be read')); }
+      });
+    });
+    req.on('timeout', () => req.destroy(new Error('no answer in time')));
+    req.on('error', (e) => reject(new Error(`cannot reach Anthropic: ${e.message}`)));
+  }));
+}
+
+// The codex binary: CODEX_BIN, PATH, else the most recent one bundled with the ChatGPT VS Code extension or the app.
+function codexBinary() {
+  if (process.env.CODEX_BIN) return process.env.CODEX_BIN;
+  const exe = IS_WINDOWS ? 'codex.exe' : 'codex';
+  const isFile = (f) => { try { return fs.statSync(f).isFile(); } catch { return false; } };
+  for (const dir of (process.env.PATH || '').split(path.delimiter)) if (dir && isFile(path.join(dir, exe))) return path.join(dir, exe);
+  const found = ['/Applications/Codex.app/Contents/Resources/codex'];
+  const ext = path.join(os.homedir(), '.vscode', 'extensions');
+  try {
+    for (const d of fs.readdirSync(ext)) {
+      if (!d.startsWith('openai.chatgpt-')) continue;
+      try { for (const arch of fs.readdirSync(path.join(ext, d, 'bin'))) found.push(path.join(ext, d, 'bin', arch, exe)); } catch { /* no bin folder */ }
+    }
+  } catch { /* no extensions folder */ }
+  let best = null, at = -1;
+  for (const f of found) {
+    try { const st = fs.statSync(f); if (st.isFile() && st.mtimeMs > at) { best = f; at = st.mtimeMs; } } catch { /* not there */ }
+  }
+  return best;
+}
+
+// Ask `codex app-server` for account/rateLimits/read. No model turn is started.
+function codexRateLimits() {
+  return new Promise((resolve, reject) => {
+    const bin = codexBinary();
+    if (!bin) return reject(new Error('codex not found (install the Codex CLI or set CODEX_BIN)'));
+    let child;
+    try {
+      child = cp.spawn(bin, ['app-server', '--listen', 'stdio://'], { cwd: os.homedir(), stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true });
+    } catch (e) { return reject(new Error(`cannot start codex: ${e.message}`)); }
+    if (child.pid) quotaProbes.add(child.pid);
+    let done = false;
+    let buf = '';
+    let hardKill = null;
+    const finish = (err, result) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      if (child.exitCode == null && child.signalCode == null) {
+        try { child.kill(); } catch { /* already gone */ }
+        hardKill = setTimeout(() => { try { child.kill('SIGKILL'); } catch { /* already gone */ } }, 3000);
+      }
+      if (err) reject(err); else resolve(result);
+    };
+    const timer = setTimeout(() => finish(new Error('codex did not answer in time')), QUOTA_TIMEOUT);
+    const send = (m) => { try { child.stdin.write(JSON.stringify(m) + '\n'); } catch { /* it stopped: the exit handler reports it */ } };
+    child.on('error', (e) => finish(new Error(`cannot start codex: ${e.message}`)));
+    child.on('exit', () => {
+      quotaProbes.delete(child.pid);
+      if (hardKill) clearTimeout(hardKill);
+      finish(new Error('codex stopped before answering'));
+    });
+    child.stdin.on('error', () => { /* same */ });
+    child.stdout.setEncoding('utf8');
+    child.stdout.on('data', (d) => {
+      buf += d;
+      for (let nl = buf.indexOf('\n'); nl >= 0; nl = buf.indexOf('\n')) {
+        const line = buf.slice(0, nl);
+        buf = buf.slice(nl + 1);
+        let m;
+        try { m = JSON.parse(line); } catch { continue; }
+        if (!m || typeof m !== 'object') continue;
+        if (m.method && 'id' in m) { send({ id: m.id, error: { code: -32601, message: 'unsupported' } }); continue; } // a request to us: decline
+        if (m.id !== 1 && m.id !== 2) continue;
+        if (m.error) return finish(new Error(`codex: ${m.error.message || 'error'} (check \`codex login status\`)`));
+        if (m.id === 2) return finish(null, m.result);
+        send({ method: 'initialized' });
+        send({ id: 2, method: 'account/rateLimits/read', params: null });
+      }
+    });
+    send({ id: 1, method: 'initialize', params: { clientInfo: { name: 'agent-activity-monitor', title: 'Agent Activity Monitor', version: '1.0.0' } } });
+  });
+}
+
+// Rows from the result of account/rateLimits/read.
+function codexRows(result) {
+  let buckets = (result && result.rateLimitsByLimitId) || {};
+  if (!Object.keys(buckets).length && result && result.rateLimits) buckets = { codex: result.rateLimits };
+  const rows = [];
+  for (const [key, bucket] of Object.entries(buckets)) {
+    for (const field of ['primary', 'secondary']) {
+      const e = bucket && bucket[field];
+      if (!e || e.usedPercent == null) continue;
+      const mins = e.windowDurationMins;
+      let window = mins === 10080 ? 'weekly' : mins === 1440 ? 'daily' : mins && mins % 60 === 0 ? `${mins / 60}h` : mins ? `${mins}m` : field;
+      if (key !== 'codex') window += '-' + String(bucket.limitName || key).toLowerCase().replace(/ /g, '-');
+      rows.push(quotaRow('codex', window, e.usedPercent, e.resetsAt != null ? e.resetsAt * 1000 : null));
+    }
+  }
+  if (!rows.length) throw new Error('codex reported no quota window for this account');
+  return rows;
+}
+
+// Both tools, each on its own: {at, rows, errors}. A tool that cannot be read is an error line: unknown, not unlimited.
+async function readQuota(tools = QUOTA_TOOLS) {
+  const read = { claude: claudeQuota, codex: () => codexRateLimits().then(codexRows) };
+  const rows = [];
+  const errors = [];
+  const results = await Promise.allSettled(tools.map((t) => read[t]()));
+  results.forEach((r, i) => {
+    if (r.status === 'fulfilled') rows.push(...r.value);
+    else errors.push(`${tools[i]}: ${r.reason && r.reason.message ? r.reason.message : r.reason}`);
+  });
+  return { at: Date.now(), rows, errors };
+}
+
+// The quota every VS Code window shows comes from one file next to the event log, quota.json: a window reads
+// the services only when that file is older than `maxAgeMs`, so ten windows do not ask ten times.
+// While one window reads them, quota.json.lock tells the others to keep what they have (null: nothing yet) and
+// look again at their next check. A lock older than a minute was left behind and is ignored.
+async function sharedQuota(maxAgeMs, force = false) {
+  const file = path.join(path.dirname(logPath()), 'quota.json');
+  const lock = file + '.lock';
+  let cached = null;
+  try {
+    const q = JSON.parse(fs.readFileSync(file, 'utf8'));
+    if (q && q.at && Array.isArray(q.rows) && Array.isArray(q.errors)) cached = q;
+  } catch { /* none yet, or half written */ }
+  if (!force) {
+    if (cached && Date.now() - cached.at < maxAgeMs) return cached;
+    try { if (Date.now() - fs.statSync(lock).mtimeMs < 60 * 1000) return cached; } catch { /* no lock */ }
+  }
+  try { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(lock, String(process.pid)); } catch { /* read anyway */ }
+  try {
+    const q = await readQuota();
+    try { fs.writeFileSync(file, JSON.stringify(q)); } catch { /* shown in this window only */ }
+    return q;
+  } finally {
+    try { fs.unlinkSync(lock); } catch { /* already gone */ }
+  }
+}
+
+function localTime(ms) {
+  if (!ms) return 'unknown';
+  const d = new Date(ms);
+  const p = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+// "claude weekly-fable     72.7% left   resets 2026-12-19 05:00", as quota.py prints it.
+function quotaLine(r) {
+  return `${r.tool.padEnd(7)}${r.window.padEnd(16)}${r.left.toFixed(1).padStart(5)}% left   resets ${localTime(r.resetsAt)}`;
+}
+// "Claude 84% · Fable 72% · Codex 68% left": what is left of every window, rounded down. '' when nothing was read.
+// The weekly window goes by the tool's name, a per-model one by the model's, any other by tool and window ("Claude 5h").
+function quotaText(rows) {
+  const cap = (w) => w[0].toUpperCase() + w.slice(1);
+  const label = (r) => (r.window === 'weekly' ? cap(r.tool) : r.window.startsWith('weekly-') ? cap(r.window.slice(7)) : `${cap(r.tool)} ${r.window}`);
+  const parts = QUOTA_TOOLS.flatMap((tool) => rows.filter((r) => r.tool === tool)).map((r) => `${label(r)} ${Math.floor(r.left)}%`);
+  return parts.length ? `${parts.join(' · ')} left` : '';
+}
+// A tooltip line: used and left. Claude Code's own panel shows what is used, the status bar what is left.
+function quotaTip(r) {
+  return `${r.tool.padEnd(7)}${r.window.padEnd(16)}${r.used.toFixed(1).padStart(5)}% used  ${r.left.toFixed(1).padStart(5)}% left   resets ${localTime(r.resetsAt)}`;
+}
+
+// `node extension.js --quota [claude|codex]`: the rows as text; exit status 1 when nothing could be read.
+async function quotaMain() {
+  const tools = QUOTA_TOOLS.filter((t) => process.argv.includes(t));
+  const q = await readQuota(tools.length ? tools : QUOTA_TOOLS);
+  for (const e of q.errors) process.stderr.write(`quota: ${e}\n`);
+  for (const r of q.rows) process.stdout.write(quotaLine(r) + '\n');
+  process.exitCode = q.rows.length ? 0 : 1;
 }
 
 // ---------------------------------------------------------------------------
@@ -1296,24 +1709,68 @@ function activate(context) {
   const tree = vscode.window.createTreeView('agentActivity.tree', { treeDataProvider: provider, showCollapseAll: true });
   context.subscriptions.push(tree);
 
-  const status = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 50);
+  // Hooks: keep the copied script current, and offer to register it where an agent has none of ours.
+  // Offered once per machine, not once per window: only the window that creates the marker file asks.
+  refreshInstalledHook();
+  const missing = Object.entries(hooksRegistered()).filter(([, has]) => has === false).map(([agent]) => (agent === 'claude' ? 'Claude Code' : 'Codex'));
+  if (missing.length) {
+    let first = false;
+    try {
+      fs.mkdirSync(path.dirname(logPath()), { recursive: true });
+      fs.writeFileSync(path.join(path.dirname(logPath()), 'hooks-offered'), new Date().toISOString(), { flag: 'wx' });
+      first = true;
+    } catch { /* another window asked, or it was asked before */ }
+    if (first) {
+      vscode.window.showInformationMessage(`Agent Activity: its hooks are not installed for ${missing.join(' and ')}. Without them a session is read from its transcript, with less detail. Install them?`, 'Install hooks', 'Not now')
+        .then((answer) => { if (answer === 'Install hooks') vscode.commands.executeCommand('agentActivity.installHooks'); });
+    }
+  }
+
+  // Priorities above 50, that of VS Code's own errors and warnings item, which otherwise sits between the two.
+  const status = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 52);
   status.command = 'workbench.view.extension.agentActivity';
   context.subscriptions.push(status);
 
   function updateStatus() {
-    let cmds = 0, agents = 0, procs = 0, blocked = 0;
-    for (const s of provider.liveSessions()) {
-      cmds += s.running.size; agents += s.agents.size;
-      if (s.attention && s.attention.level === 'blocked') blocked += 1;
-      const root = s.agentPid ? provider.procs.byPid.get(s.agentPid) : null;
-      if (root) procs += provider.procChildren(root).length;
-    }
-    const busy = cmds + agents + procs > 0;
-    status.text = blocked ? `$(bell) Agents: ${blocked} need${blocked > 1 ? '' : 's'} you` : busy ? `$(sync~spin) Agents: ${cmds} cmd · ${agents} agent · ${procs} proc` : '$(check) Agents: idle';
-    status.backgroundColor = blocked ? new vscode.ThemeColor('statusBarItem.warningBackground') : undefined;
+    const st = statusSummary(provider);
+    status.text = `$(${st.blocked ? 'bell' : st.busy ? 'sync~spin' : 'check'}) ${st.text}`;
+    status.backgroundColor = st.blocked ? new vscode.ThemeColor('statusBarItem.warningBackground') : undefined;
     status.tooltip = 'Agent Activity Monitor — click to open';
     status.show();
   }
+
+  // Plan quota, next to it. Checked every minute against the shared quota.json, which is renewed every
+  // `agentActivity.quotaMinutes`; a click reads the services at once.
+  const quota = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 51);
+  quota.command = 'agentActivity.refreshQuota';
+  context.subscriptions.push(quota);
+  let quotaTimer = null;
+  let quotaBusy = false;
+  async function refreshQuota(force = false) {
+    const minutes = cfg().get('quotaMinutes', 5);
+    if (!(minutes > 0) || quotaBusy) return;
+    quotaBusy = true;
+    try {
+      const q = await sharedQuota(minutes * 60 * 1000, force);
+      if (!q) return; // another window is reading it
+      const text = quotaText(q.rows);
+      if (!text || !(cfg().get('quotaMinutes', 5) > 0)) { quota.hide(); return; }
+      quota.text = `$(pie-chart) ${text}`;
+      quota.backgroundColor = Math.min(...q.rows.map((r) => r.left)) < QUOTA_LOW ? new vscode.ThemeColor('statusBarItem.warningBackground') : undefined;
+      const tip = new vscode.MarkdownString(`Plan quota, read at ${new Date(q.at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}. Click to read it again.`);
+      tip.appendCodeblock(q.rows.map(quotaTip).concat(q.errors.map((e) => `not read: ${e}`)).join('\n'), 'text');
+      quota.tooltip = tip;
+      quota.show();
+    } catch { /* next minute retries */ } finally { quotaBusy = false; }
+  }
+  function scheduleQuota() {
+    if (quotaTimer) clearInterval(quotaTimer);
+    quotaTimer = null;
+    if (!(cfg().get('quotaMinutes', 5) > 0)) { quota.hide(); return; }
+    quotaTimer = setInterval(refreshQuota, 60 * 1000);
+    refreshQuota();
+  }
+  scheduleQuota();
 
   const agentMeta = new AgentMeta();
   let timer = null;
@@ -1352,6 +1809,31 @@ function activate(context) {
   schedule();
   tick();
 
+  async function openHere(s) {
+    // Claude Code: its editor.open command takes a session id and focuses an already-open panel for it.
+    const attempts = s.kind === 'codex'
+      ? [['chatgpt.openSidebar']]
+      : [['claude-vscode.editor.open', s.id], ['claude-vscode.editor.openLast'], ['claude-vscode.focus']];
+    for (const [cmd, ...args] of attempts) {
+      try { await vscode.commands.executeCommand(cmd, ...args); return; } catch { /* try the next one */ }
+    }
+    vscode.window.showInformationMessage(`Session ${s.id.slice(0, 8)} in ${s.cwd}`);
+  }
+  // open.json, next to the event log: "open this session", left by the window where it was clicked for the
+  // window that has its folder (see agentActivity.openSession). Acted on once, and only while it is fresh:
+  // a window that had to be started reads it when the extension activates.
+  const openNotePath = () => path.join(path.dirname(logPath()), 'open.json');
+  let lastNote = 0;
+  function readOpenNote() {
+    let j;
+    try { j = JSON.parse(fs.readFileSync(openNotePath(), 'utf8')); } catch { return; }
+    if (!j || !j.id || !j.cwd || !(j.at > lastNote) || Date.now() - j.at > 30000) return;
+    if (!isCurrent(j.cwd, currentWorkspaceRoots())) return;
+    lastNote = j.at;
+    openHere(j);
+  }
+  readOpenNote();
+
   // React quickly to new hook events instead of waiting for the next poll.
   let watcher = null;
   function watchLog() {
@@ -1359,16 +1841,37 @@ function activate(context) {
     const dir = path.dirname(logPath());
     try { fs.mkdirSync(dir, { recursive: true }); } catch { /* ignore */ }
     try {
-      watcher = fs.watch(dir, (_e, name) => { if (!name || name === path.basename(logPath())) tickSoon(); });
+      watcher = fs.watch(dir, (_e, name) => {
+        if (name === 'open.json') readOpenNote();
+        else if (!name || name === path.basename(logPath())) tickSoon();
+      });
     } catch { /* fall back to polling only */ }
   }
   watchLog();
 
   context.subscriptions.push(
     vscode.workspace.onDidChangeConfiguration((e) => {
-      if (e.affectsConfiguration('agentActivity')) { schedule(); watchLog(); events.reset(); events.loadInitial(); tick(); }
+      if (e.affectsConfiguration('agentActivity')) { schedule(); watchLog(); events.reset(); events.loadInitial(); tick(); scheduleQuota(); }
     }),
     vscode.commands.registerCommand('agentActivity.refresh', tick),
+    vscode.commands.registerCommand('agentActivity.refreshQuota', () => refreshQuota(true)),
+    vscode.commands.registerCommand('agentActivity.installHooks', async () => {
+      if (!hasJq()) {
+        const answer = await vscode.window.showWarningMessage('The hook script needs jq, and jq was not found. Install it (brew install jq, apt install jq), then run this command again.', 'Install anyway');
+        if (answer !== 'Install anyway') return;
+      }
+      try {
+        const done = installHooks();
+        if (!done.length) { vscode.window.showWarningMessage('Neither ~/.claude nor ~/.codex exists: there is no agent to register the hooks for.'); return; }
+        vscode.window.showInformationMessage(`Hooks installed for ${done.join(' and ')}: sessions started from now on report their calls.${done.includes('Codex') ? ' Codex ignores them until you trust them: run /hooks in its TUI.' : ''}`);
+        tick();
+      } catch (e) { vscode.window.showErrorMessage(`Hooks not installed: ${e.message}`); }
+    }),
+    vscode.commands.registerCommand('agentActivity.removeHooks', async () => {
+      const ok = await vscode.window.showWarningMessage('Remove the Agent Activity hooks from Claude Code and Codex? Other hooks are kept.', { modal: true }, 'Remove');
+      if (ok !== 'Remove') return;
+      try { removeHooks(); vscode.window.showInformationMessage('Agent Activity hooks removed. Sessions are now read from their transcripts.'); } catch (e) { vscode.window.showErrorMessage(`Hooks not removed: ${e.message}`); }
+    }),
     vscode.commands.registerCommand('agentActivity.openLog', () => {
       vscode.workspace.openTextDocument(logPath()).then((d) => vscode.window.showTextDocument(d), () => vscode.window.showWarningMessage('No event log yet: ' + logPath()));
     }),
@@ -1388,14 +1891,17 @@ function activate(context) {
     }),
     vscode.commands.registerCommand('agentActivity.openSession', async (s) => {
       if (!s) return;
-      // Claude Code: its editor.open command takes a session id and focuses an already-open panel for it.
-      const attempts = s.kind === 'codex'
-        ? [['chatgpt.openSidebar']]
-        : [['claude-vscode.editor.open', s.id], ['claude-vscode.editor.openLast'], ['claude-vscode.focus']];
-      for (const [cmd, ...args] of attempts) {
-        try { await vscode.commands.executeCommand(cmd, ...args); return; } catch { /* try the next one */ }
+      // A session started in the VS Code window of another folder is opened there: opening a folder that a
+      // window already has brings that window forward, and the note tells the extension there which session.
+      const from = (provider.meta.get(s.id) || {}).entrypoint;
+      if (s.cwd && (from === 'claude-vscode' || from === 'vscode') && !isCurrent(s.cwd, currentWorkspaceRoots())) {
+        try {
+          fs.writeFileSync(openNotePath(), JSON.stringify({ id: s.id, kind: s.kind, cwd: s.cwd, at: Date.now() }));
+          await vscode.commands.executeCommand('vscode.openFolder', vscode.Uri.file(s.cwd), { forceNewWindow: true });
+          return;
+        } catch { /* open it here instead */ }
       }
-      vscode.window.showInformationMessage(`Session ${s.id.slice(0, 8)} in ${s.cwd}`);
+      openHere(s);
     }),
     vscode.commands.registerCommand('agentActivity.openItem', async (r) => {
       if (!r) return;
@@ -1427,12 +1933,14 @@ function activate(context) {
       const text = node && node.p ? cleanCommand(node.p.command) : node && node.ev ? node.ev.summary : '';
       if (text) vscode.env.clipboard.writeText(text);
     }),
-    { dispose: () => { if (timer) clearInterval(timer); if (soon) clearTimeout(soon); if (watcher) watcher.close(); agentMeta.close(); } },
+    { dispose: () => { if (timer) clearInterval(timer); if (quotaTimer) clearInterval(quotaTimer); if (soon) clearTimeout(soon); if (watcher) watcher.close(); agentMeta.close(); } },
   );
 }
 
 function deactivate() {}
 
-module.exports = { activate, deactivate, renderTree, compactCommand };
+module.exports = { activate, deactivate, renderTree, compactCommand, claudeRows, codexRows, quotaLine, quotaText };
 
 if (require.main === module && process.argv.includes('--dump')) dumpMain();
+if (require.main === module && process.argv.includes('--quota')) quotaMain();
+if (require.main === module && (process.argv.includes('--install-hooks') || process.argv.includes('--remove-hooks'))) hooksMain();

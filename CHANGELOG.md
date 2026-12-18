@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.4 - 2026-12-19
+
+- Shorter description: the Marketplace cuts it at 300 characters, and it ended
+  in the middle of a parenthesis. No change in behaviour.
+
 ## 0.3.3 - 2026-12-19
 
 - The hooks are installed from the extension: **Agent Activity: Install hooks**

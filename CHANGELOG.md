@@ -2,8 +2,10 @@
 
 ## 0.3.4 - 2026-12-19
 
-- Shorter description: the Marketplace cuts it at 300 characters, and it ended
-  in the middle of a parenthesis. No change in behaviour.
+- The extension's page on the Marketplace: the description is shorter (it was
+  cut at 300 characters, in the middle of a parenthesis), and the end of the
+  README is back (a `<event>` outside code hid everything after it). No change
+  in behaviour.
 
 ## 0.3.3 - 2026-12-19
 

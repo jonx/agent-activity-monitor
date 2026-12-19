@@ -221,7 +221,7 @@ point to GitHub.
 
 The hook commands are short (`~/…/log-event.sh <event>`), because Claude Code
 prints them in its compaction summary and in hook errors. In Codex each hook is
-named "Agent Activity: <event>".
+named `Agent Activity: <event>`.
 
 ### Tests
 

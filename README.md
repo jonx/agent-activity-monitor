@@ -152,7 +152,7 @@ your plan quota.
    with its calls read from its transcript (Claude Code,
    `~/.claude/projects/…/<session>.jsonl`) or rollout file (Codex).
 4. A text mirror of the view is written to `~/.agent-activity/tree.txt`, so an
-   agent (or `tail -f`) can read what you see.
+   agent (or `tail -f`) can read what you see: see [For agents](#for-agents).
 5. The plan quota is read as
    [claude-codex-quota](https://github.com/jonx/claude-codex-quota) does. The
    figures are kept in `~/.agent-activity/quota.json`, which all VS Code
@@ -165,6 +165,51 @@ usage endpoint: each read is guarded, and a change there costs detail, not the
 view.
 
 Plain JavaScript, no dependencies, no build step.
+
+## For agents
+
+The extension has already read the quota and the state of every session, so an
+agent can read two files instead of asking for them again. Both are plain files
+in `~/.agent-activity/`, kept current while a VS Code window is open.
+
+**`quota.json`**: what is left of both plans.
+
+```json
+{
+  "at": 1797654330484,
+  "rows": [
+    { "tool": "claude", "window": "weekly", "used": 18.0, "left": 82.0, "resetsAt": 1798257600000 },
+    { "tool": "claude", "window": "weekly-fable", "used": 32.0, "left": 68.0, "resetsAt": 1798257600000 },
+    { "tool": "codex", "window": "weekly", "used": 32.0, "left": 68.0, "resetsAt": 1798153200000 }
+  ],
+  "errors": []
+}
+```
+
+- `used` and `left` are percentages of the window. `window` is `weekly`, `5h`,
+  or a per-model one such as `weekly-fable`.
+- `at` is when the figures were read and `resetsAt` when the window starts
+  again, both in milliseconds since 1970.
+- A plan that could not be read has no row and one line in `errors`: its quota
+  is unknown, not unlimited.
+- The file is renewed every `agentActivity.quotaMinutes` (five by default). An
+  older `at` means no VS Code window is open, or the quota is turned off.
+
+```sh
+jq -r '.rows[] | "\(.tool) \(.window): \(.left)% left"' ~/.agent-activity/quota.json
+```
+
+**`tree.txt`**: the view as text, one line per project, session, running call
+and process, rewritten whenever the view changes.
+
+Agents do not know these files exist. To tell yours, add a line to your
+`CLAUDE.md` or `AGENTS.md`, for example:
+
+```
+Plan quota: ~/.agent-activity/quota.json holds what is left of the Claude and
+Codex plans (rows[].left, in percent). Read it when you need to know; if "at"
+(milliseconds) is more than ten minutes old, the figures are stale.
+```
 
 ## Settings
 

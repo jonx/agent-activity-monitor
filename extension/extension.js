@@ -1726,8 +1726,8 @@ function activate(context) {
     }
   }
 
-  // Priorities above 50, that of VS Code's own errors and warnings item, which otherwise sits between the two.
-  const status = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 52);
+  // Last of the left-hand items: its text changes length all the time, and would shift whatever came after it.
+  const status = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, -1000);
   status.command = 'workbench.view.extension.agentActivity';
   context.subscriptions.push(status);
 
@@ -1739,8 +1739,8 @@ function activate(context) {
     status.show();
   }
 
-  // Plan quota, next to it. Checked every minute against the shared quota.json, which is renewed every
-  // `agentActivity.quotaMinutes`; a click reads the services at once.
+  // Plan quota, before VS Code's own errors and warnings item (priority 50). Checked every minute against the
+  // shared quota.json, which is renewed every `agentActivity.quotaMinutes`; a click reads the services at once.
   const quota = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 51);
   quota.command = 'agentActivity.refreshQuota';
   context.subscriptions.push(quota);

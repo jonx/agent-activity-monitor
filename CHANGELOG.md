@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.3.5 - 2026-12-22
+
+- Status bar: `Agents: ...` is now the last item on the left, after the plan
+  quota and VS Code's errors and warnings. Its text changes length all the
+  time, and it moved the quota each time.
+- README: "For agents", how an agent can read the plan quota and the view from
+  `~/.agent-activity/`.
+
 ## 0.3.4 - 2026-12-19
 
 - The extension's page on the Marketplace: the description is shorter (it was

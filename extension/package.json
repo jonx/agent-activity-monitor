@@ -2,7 +2,7 @@
   "name": "agent-activity-monitor",
   "displayName": "Agent Activity Monitor",
   "description": "See what Claude Code and Codex are running right now: commands, background jobs, sub-agents and processes, per session. Also shows how much of both plans is left: for that, your Claude Code login token is sent to Anthropic's usage endpoint (one setting turns it off).",
-  "version": "0.3.4",
+  "version": "0.3.5",
   "publisher": "Jkn",
   "author": {
     "name": "John Knipper",

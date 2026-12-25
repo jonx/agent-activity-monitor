@@ -1,5 +1,7 @@
 # Agent Activity Monitor
 
+**[Install from the Visual Studio Marketplace](https://marketplace.visualstudio.com/items?itemName=Jkn.agent-activity-monitor)**
+
 See what Claude Code and Codex are actually running, right now, from VS Code:
 every session of every project in one tree, the ones that wait for you on top,
 and how much of both plans is left in the status bar. Nothing depends on the
@@ -45,7 +47,9 @@ The screenshot shows demo sessions.
 
 ## Getting started
 
-1. Install the extension from the Extensions view of VS Code, or download the
+1. Install the extension from the
+   [Marketplace](https://marketplace.visualstudio.com/items?itemName=Jkn.agent-activity-monitor)
+   or the Extensions view of VS Code (search "Agent Activity Monitor"), or download the
    `.vsix` from the
    [GitHub releases](https://github.com/jonx/agent-activity-monitor/releases)
    and run `Extensions: Install from VSIX...`. The view appears in the activity

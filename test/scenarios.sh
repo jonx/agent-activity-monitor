@@ -304,5 +304,63 @@ check "hooks: the event log survives removal" "events.jsonl"
 echo '{ not json' > $H3/.claude/settings.json
 OUT=$(ext --install-hooks; echo "exit $?"; cat $H3/.claude/settings.json); check "hooks: a settings file that is not JSON is left untouched" "left untouched"; check "hooks: ...with status 1" "exit 1"; check "hooks: ...and unchanged" "{ not json"
 
+# --- 22. Kimi Code: no hooks, everything from its lock, state and wire.jsonl; its pid is a host it shares with others
+H4=$T/h4; K=$H4/.kimi-code; KS=$K/sessions/wd_kimi_1/session_k1; mkdir -p $K/locks/sessions $KS/agents/main $KS/agents/sub-1 $H4/.claude/sessions
+kdump() { HOME=$H4 runnode "$REPO/extension/extension.js" --dump "$@" 2>&1; }
+w() { echo "$2" >> $KS/agents/$1/wire.jsonl; }       # w <agent> <record>
+call() { w "$1" "{\"type\":\"context.append_loop_event\",\"event\":{\"type\":\"tool.call\",\"toolCallId\":\"$2\",\"name\":\"$3\",\"args\":$4},\"time\":$(nowms)}"; }
+result() { w "$1" "{\"type\":\"context.append_loop_event\",\"event\":{\"type\":\"tool.result\",\"toolCallId\":\"$2\",\"result\":$3},\"time\":$(nowms)}"; }
+cat > $H4/host.sh <<'SH'
+(exec -a unrelated-server sleep 300) &
+(exec -a sleepy-K sleep 300) & echo $! > "$1/bg.pid"
+until [ -e "$1/go" ]; do sleep 0.1; done
+sh -c "cd '/' && sleep 299; true" &
+trap 'for p in $(jobs -p); do pkill -P $p; kill $p; done 2>/dev/null; exit' TERM
+wait
+SH
+t0=$(nowms)
+bash $H4/host.sh $H4 & KP=$!; PIDS+=($KP)
+sleep 1; BG=$(cat $H4/bg.pid)
+echo "{\"version\":1,\"pid\":$KP,\"startedAt\":$(nowms),\"clientIdentity\":\"kimi_code_vscode\"}" > $K/locks/sessions/session_k1.lock
+echo '{"id":"session_k1","version":2,"cwd":"/p/kimi","title":"Port the set list","lastPrompt":"go on","updatedAt":'$t0',"agents":{"main":{"type":"main"},"sub-1":{"type":"sub","labels":{"profileName":"explore"}}}}' > $KS/state.json
+w main "{\"type\":\"turn.prompt\",\"input\":[{\"type\":\"text\",\"text\":\"go on\"}],\"turnId\":1,\"time\":$(nowms)}"
+call main k1 Read '{"path":"/p/kimi/list.md"}'; result main k1 '{"output":"x"}'
+call main k2 Bash '{"command":"false","description":"Check the list"}'; result main k2 '{"output":"boom\nCommand failed with exit code: 3.","isError":true}'
+call main k3 Bash '{"command":"sleepy-K 300","description":"Fetch videos","run_in_background":true}'
+w main "{\"type\":\"task.started\",\"info\":{\"taskId\":\"bash-1\",\"description\":\"Fetch videos\",\"detached\":true,\"kind\":\"process\",\"command\":\"sleepy-K 300\",\"pid\":$BG,\"startedAt\":$(nowms),\"parentToolCallId\":\"k3\"},\"time\":$(nowms)}"
+result main k3 '{"output":"task_id: bash-1"}'
+touch $H4/go
+call main k4 Bash '{"command":"sleep 299; true","description":"Wait a while"}'
+call main k5 Agent '{"prompt":"Find every tax rule","description":"Explore tax rules","subagent_type":"explore"}'
+w sub-1 "{\"type\":\"turn.prompt\",\"input\":[{\"type\":\"text\",\"text\":\"Find every tax rule\"}],\"turnId\":0,\"time\":$(nowms)}"
+call sub-1 u1 Grep '{"pattern":"vat"}'
+sleep 1
+OUT=$(kdump | only kimi); check "kimi: session under its title" "Port the set list  [4 running"
+check "kimi: background task with its process" "Fetch videos  [Bash bg pid $BG"; checkcount "kimi: ...listed once" "Fetch videos" 1
+OUT2=$OUT; OUT=$(grep "Wait a while" <<<"$OUT"); check "kimi: foreground command paired with its process" "· → sleep"; OUT=$OUT2; checknot "kimi: other children of the host are not the session's" "unrelated-server"
+check "kimi: sub-agent" "Explore tax rules  [explore"; checkcount "kimi: ...on one line with its Agent call" "Explore tax rules" 1; check "kimi: ...with its calls" "vat  [Grep"
+check "kimi: finished call" "list.md  [Read"; check "kimi: failed call with its exit code" "Check the list  [exit 3"
+OUT=$(kdump --status); check "kimi: status bar" "Agents: 3 cmd · 1 agent"
+w main "{\"type\":\"interaction.request\",\"id\":\"ap1\",\"kind\":\"approval\",\"request\":{\"toolName\":\"Bash\",\"action\":\"Running: rm\",\"display\":{\"description\":\"Clean the folder\"}},\"time\":$(nowms)}"
+OUT=$(kdump); check "kimi: approval asked" "needs you: permission: Clean the folder"
+w main "{\"type\":\"interaction.resolved\",\"id\":\"ap1\",\"response\":{},\"time\":$(nowms)}"
+OUT=$(kdump | only kimi); checknot "kimi: approval answered" "needs you"
+# Records of another shape, unknown ones and broken lines change nothing.
+cp $KS/agents/main/wire.jsonl $H4/good.jsonl
+w main '{"type":"tool.call"}'; w main '{"type":"turn.ended'; w main '{"type":"task.started","info":7}'; w main '{"type":"context.append_loop_event","event":{"type":"tool.call","toolCallId":"z","name":{"a":1},"args":"?"}}'
+w main '{"type":"interaction.request","request":null}'; w main '{"type":"interaction.resolved"}'; w main '{"type":"brand.new","x":[]}'; w main 'null'
+OUT=$(kdump); check "kimi: malformed records are ignored" "Port the set list  ["; check "kimi: ...and the rest is still read" "Fetch videos  [Bash bg pid $BG"
+cp $H4/good.jsonl $KS/agents/main/wire.jsonl
+w main "{\"type\":\"task.terminated\",\"info\":{\"taskId\":\"bash-1\",\"status\":\"failed\",\"exitCode\":1,\"endedAt\":$(nowms)},\"time\":$(nowms)}"
+w sub-1 "{\"type\":\"turn.ended\",\"reason\":\"completed\",\"time\":$(nowms)}"
+w main "{\"type\":\"turn.ended\",\"reason\":\"failed\",\"error\":{\"code\":\"rate_limit\",\"message\":\"quota used up\"},\"time\":$(nowms)}"
+OUT=$(kdump | only kimi); check "kimi: failed turn" "stopped: quota used up"; check "kimi: background task ended" "Fetch videos  [exit 1 · Bash bg"; checknot "kimi: nothing left running" "running"
+# A Claude session next to it: whatever happens to Kimi's files, it stays, and the dump succeeds.
+echo "{\"pid\":$$,\"sessionId\":\"s-beside\",\"cwd\":\"/p/beside\",\"name\":\"Beside Kimi\",\"status\":\"idle\",\"updatedAt\":$t0}" > $H4/.claude/sessions/$$.json
+for broken in 'echo "[]" > $KS/state.json' 'echo "{ no" > $KS/state.json' 'echo "null" > $K/locks/sessions/session_k1.lock' 'rm -rf $K/sessions' 'rm -rf $K/locks; echo x > $K/locks'; do
+  eval "$broken"; OUT=$(kdump; echo "exit $?")
+  check "kimi: ignored after: $broken" "Beside Kimi"; checknot "kimi: ...session left out" "Port the set list"; check "kimi: ...no crash" "exit 0"
+done
+
 echo "---- $pass passed, $fail failed"
 [ "$fail" -eq 0 ]

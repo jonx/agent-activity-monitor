@@ -2,6 +2,7 @@
 // Two data sources, both fed without the agent's cooperation:
 //   1. ~/.agent-activity/events.jsonl, appended by Claude Code / Codex hooks (tool calls, sub-agents, sessions)
 //   2. `ps`, scanned every few seconds for descendants of every `claude` / `codex` process
+// Kimi Code needs no hooks: its own session logs say all of it (see "Kimi Code").
 // And, apart from the tree, the plan quota of both in the status bar (see "Plan quota").
 'use strict';
 
@@ -301,7 +302,7 @@ class EventState {
       const m = meta.get(s.id);
       if (!m || s.ended) continue;
       if (m.kind === 'claude') this.reconcileClaude(s, m);
-      else this.reconcileCodex(s, m, meta);
+      else if (m.kind === 'codex') this.reconcileCodex(s, m, meta);
     }
   }
 
@@ -610,9 +611,10 @@ const COLOR = {
   background: () => new vscode.ThemeColor('agentActivity.background'),
   claude: () => new vscode.ThemeColor('agentActivity.claude'),
   codex: () => new vscode.ThemeColor('agentActivity.codex'),
+  kimi: () => new vscode.ThemeColor('agentActivity.kimi'),
 };
 // A live session's icon takes its agent's color; the icon's shape says what the session is doing.
-const AGENTS = ['claude', 'codex'];
+const AGENTS = ['claude', 'codex', 'kimi'];
 function agentColor(kind) { return (AGENTS.includes(kind) ? COLOR[kind] : COLOR.working)(); }
 
 function currentWorkspaceRoots() {
@@ -689,7 +691,8 @@ class Provider {
       const p = procs.find((q) => q.pid === r.pid && !claimed.has(q.pid)) || matchProcess(r, procs, claimed);
       if (p) { claimed.add(p.pid); byCall.set(r, p); }
     }
-    return { byCall, rest: procs.filter((p) => !claimed.has(p.pid)) };
+    // A shared host (VS Code's extension host, for Kimi Code) has children that are not this session's.
+    return { byCall, rest: s.sharedHost ? [] : procs.filter((p) => !claimed.has(p.pid)) };
   }
 
   procChildren(root) {
@@ -795,12 +798,12 @@ class Provider {
       last && !s.ended ? `last call: ${last.tool} ${ago(now - last.end)} ago` : '', `session ${s.id}`, `${s.kind} pid ${s.agentPid || '?'}`, m.name ? `name ${m.name}` : '',
       m.model ? `model ${m.model}` : '', m.tokens ? `tokens ${m.tokens.toLocaleString()}` : '', m.branch ? `branch ${m.branch}` : '',
       s.permissionMode ? `permissions ${s.permissionMode}` : '', s.effort || m.effort ? `effort ${s.effort || m.effort}` : '',
-      s.adopted ? (s.kind === 'codex' ? 'no hook events: read from its rollout file (approve the Codex hooks with /hooks for live calls and processes)'
+      s.adopted && s.kind !== 'kimi' ? (s.kind === 'codex' ? 'no hook events: read from its rollout file (approve the Codex hooks with /hooks for live calls and processes)'
         : 'no hook events: read from its transcript and session file') : '',
       s.attention ? `\n${s.attention.msg}` : '', s.failure ? `\n${s.failure.msg}` : ''].filter(Boolean).join('\n');
     // Nothing to show under it: no arrow, no "nothing running" line.
     const root = s.agentPid ? this.procs.byPid.get(s.agentPid) : null;
-    const empty = !running && !s.recent.length && !(root && this.procChildren(root).length);
+    const empty = !running && !s.recent.length && !(root && !s.sharedHost && this.procChildren(root).length);
     return new Node(fit(title, 1), empty ? vscode.TreeItemCollapsibleState.None : running || isBlocked(s) ? vscode.TreeItemCollapsibleState.Expanded : vscode.TreeItemCollapsibleState.Collapsed, {
       kind: 'session', s, id: `session:${s.id}`,
       description: `${state}${turn}${lastHint}`,
@@ -1039,6 +1042,145 @@ function claudeSummary(name, input) {
 }
 const TRANSCRIPT_LINE_MAX = 4 * 1024 * 1024; // longer lines (huge tool results) are only scanned for their ids
 
+// ---------------------------------------------------------------------------
+// Kimi Code (CLI and VS Code extension), read without hooks from ~/.kimi-code:
+//   locks/sessions/<id>.lock: {pid, startedAt, clientIdentity}, while a process holds the session open.
+//   sessions/<workspace>/<id>/state.json: title, lastPrompt, cwd, agents.
+//   sessions/<workspace>/<id>/agents/<main | sub-agent>/wire.jsonl: one record per line, append-only. Turns, tool
+//     calls and results, approvals and questions, background tasks with their pid.
+// The VS Code extension has no process of its own: its pid is VS Code's extension host.
+// Not a documented format: an unknown record is ignored, and a session that cannot be read is left out.
+// ---------------------------------------------------------------------------
+const KIMI_RECORDS = /"type":\s*"(turn\.prompt|turn\.ended|tool\.call|tool\.result|interaction\.request|interaction\.resolved|task\.started|task\.terminated|full_compaction\.\w+|context\.apply_compaction|usage\.record)"/;
+const text = (x) => (typeof x === 'string' ? x : '');
+
+// Applies one wire.jsonl record to what is known of that agent (see readKimiLog).
+function applyKimi(r, j) {
+  const at = Number(j.time) || Date.now();
+  const done = (c) => { r.recent = [c, ...r.recent.filter((x) => x.tool_use_id !== c.tool_use_id)].slice(0, ROLLOUT_RECENT); };
+  const over = () => { r.open.clear(); r.asks.clear(); r.compacting = false; };
+  const e = j.type === 'context.append_loop_event' ? j.event || {} : j;
+  switch (e.type) {
+    case 'turn.prompt':
+      over();
+      r.turn = { status: 'inProgress', at, error: null };
+      r.turnCalls = 0;
+      r.input = (Array.isArray(j.input) ? j.input : []).map((c) => text(c && c.text)).join(' ');
+      break;
+    case 'turn.ended': {
+      over();
+      const err = j.error || {};
+      const failed = j.reason === 'failed' || j.reason === 'blocked';
+      r.turn = { status: failed ? 'failed' : 'completed', at, error: failed ? text(err) || text(err.message) || text(err.code) || `turn ${j.reason}` : null };
+      break;
+    }
+    case 'tool.call': {
+      if (!text(e.toolCallId)) break;
+      const args = e.args && typeof e.args === 'object' ? e.args : {};
+      const tool = text(e.name) || 'tool';
+      r.open.set(e.toolCallId, { tool, tool_use_id: e.toolCallId, key: e.toolCallId, start: at, summary: claudeSummary(tool, args) || text(args.query).slice(0, 240),
+        command: tool === 'Bash' ? text(args.command).slice(0, 600) : null, prompt: tool === 'Agent' ? text(args.prompt) : '' });
+      if (r.open.size > 50) r.open.delete(r.open.keys().next().value);
+      r.turnCalls += 1;
+      break;
+    }
+    case 'tool.result': {
+      const c = r.open.get(e.toolCallId);
+      r.open.delete(e.toolCallId);
+      // A background command answers at once: it ends with its task.
+      if (!c || [...r.tasks.values()].some((t) => t.tool_use_id === c.tool_use_id)) break;
+      const res = e.result || {};
+      const ok = res.isError !== true;
+      const out = typeof res.output === 'string' ? res.output : JSON.stringify(res.output || '');
+      const code = ok ? null : out.match(/exit code:? (\d+)\D*$/i);
+      done({ ...c, end: at, ok, error: ok ? null : out.slice(-400), exit_code: code ? Number(code[1]) : null });
+      break;
+    }
+    case 'interaction.request': {
+      const q = j.request || {};
+      const what = text(q.display && q.display.description) || text(q.action) || text(q.toolName);
+      r.asks.set(j.id, { t: at, msg: j.kind === 'approval' ? `permission: ${what.replace(/\s+/g, ' ').slice(0, 240)}` : j.kind === 'question' ? 'question' : 'waiting for you' });
+      break;
+    }
+    case 'interaction.resolved':
+      r.asks.delete(j.id);
+      break;
+    case 'task.started': {
+      const t = j.info || {};
+      if (t.kind !== 'process' || !t.detached || !t.taskId) break;
+      const id = text(t.parentToolCallId) || String(t.taskId);
+      r.tasks.set(t.taskId, { tool: 'Bash', tool_use_id: id, key: String(t.taskId), start: Number(t.startedAt) || at, summary: (text(t.description).replace(/^Bash: [\s\S]*/, '') || text(t.command)).slice(0, 240), // "Bash: <command>" when it was given none
+        command: text(t.command).slice(0, 600), bg: true, background: true, pid: Number(t.pid) || null });
+      r.open.delete(id);
+      r.recent = r.recent.filter((x) => x.tool_use_id !== id);
+      break;
+    }
+    case 'task.terminated': {
+      const t = j.info || {};
+      const c = r.tasks.get(t.taskId);
+      r.tasks.delete(t.taskId);
+      if (c) done({ ...c, bg: false, end: Number(t.endedAt) || at, ok: t.status === 'completed', exit_code: t.exitCode != null && t.exitCode !== 0 ? Number(t.exitCode) : null });
+      break;
+    }
+    case 'full_compaction.begin':
+      r.compacting = true;
+      break;
+    case 'full_compaction.complete':
+    case 'full_compaction.cancel':
+    case 'context.apply_compaction':
+      r.compacting = false;
+      break;
+    case 'usage.record':
+      r.model = text(j.model).split('/').pop() || r.model;
+      break;
+    default: // a record of another kind that quotes one of these types
+  }
+}
+
+// A live Kimi Code session as the tree shows it, or null when the process that held it is gone.
+function kimiSession(m, procs) {
+  const now = Date.now();
+  const host = procs.available ? procs.byPid.get(m.pid) : null;
+  if (!host) return null;
+  const age = etimeMs(host.etime);
+  if (age != null && m.lockedAt && now - age > m.lockedAt + 5000) return null; // left by a crash, and the pid was reused
+  // A turn from before the lock was cut short with the process that ran it.
+  const busy = (log) => !!log.turn && log.turn.status === 'inProgress' && log.turn.at >= m.lockedAt - 2000;
+  const { log } = m;
+  const s = blankSession(m.id, 'kimi');
+  Object.assign(s, { cwd: m.cwd, agentPid: m.pid, adopted: true, sharedHost: true, idle: !busy(log), title: /^\s*</.test(m.prompt) ? '' : m.prompt.replace(/\s+/g, ' ').trim(),
+    lastTs: Math.max(m.updatedAt, log.turn ? log.turn.at : 0), recent: log.recent.slice(0, cfg().get('recentCount', 8)) });
+  if (!s.idle) Object.assign(s, { turnStart: log.turn.at, turnCalls: log.turnCalls, compacting: log.compacting });
+  if (log.turn && log.turn.status === 'failed') s.failure = { msg: log.turn.error, t: log.turn.at };
+  const asks = [];
+  const add = (l, agentId) => {
+    if (busy(l)) {
+      for (const c of l.open.values()) s.running.set(c.key, { ...c, agent_id: agentId });
+      asks.push(...l.asks.values());
+    }
+    for (const t of l.tasks.values()) if (t.pid ? procs.byPid.has(t.pid) : t.start >= m.lockedAt) s.running.set(t.key, { ...t, agent_id: agentId });
+  };
+  add(log, null);
+  for (const sub of m.subs) {
+    if (!busy(sub.log)) continue;
+    // The Agent call that started it carries the same prompt; it and the sub-agent are one line.
+    const calls = [...s.running.values()].filter((c) => c.tool === 'Agent' && !c.agentId);
+    const call = calls.find((c) => c.prompt && sub.log.input.includes(c.prompt.slice(0, 200)));
+    if (call) call.agentId = sub.id;
+    s.agents.set(sub.id, { agent_id: sub.id, agent_type: sub.role, start: sub.log.turn.at, task: call ? call.summary : '' });
+    add(sub.log, sub.id);
+  }
+  if (asks.length) s.attention = { level: 'blocked', msg: asks[0].msg, t: asks[0].t, source: 'status' };
+  // Foreground commands carry no pid: newest first, each takes the closest process started after it.
+  const cmds = codexCommandProcs(host);
+  const taken = new Set([...s.running.values()].map((c) => c.pid));
+  for (const c of [...s.running.values()].filter((x) => x.command && !x.pid).sort((a, b) => b.start - a.start)) {
+    const p = cmds.filter((q) => !taken.has(q.pid) && startedWith(c, q, now)).sort((a, b) => (etimeMs(b.etime) || 0) - (etimeMs(a.etime) || 0))[0];
+    if (p) { c.pid = p.pid; taken.add(p.pid); }
+  }
+  return s;
+}
+
 class AgentMeta {
   constructor() {
     this.claudeFiles = new Map(); // file name -> {mtimeMs, meta}
@@ -1046,6 +1188,8 @@ class AgentMeta {
     this.indexNames = new Map(); // Codex thread id -> latest thread_name
     this.rollouts = new Map(); // rollout path -> {cursor, turn}
     this.transcripts = new Map(); // Claude Code transcript path -> what it says (readTranscript)
+    this.kimiDirs = new Map(); // Kimi Code session id -> its folder
+    this.kimiLogs = new Map(); // Kimi Code wire.jsonl path -> what it says (readKimiLog)
     this.db = null; // Codex state_N.sqlite, read only
     this.dbFile = '';
     this.dbCheckedAt = 0;
@@ -1056,7 +1200,76 @@ class AgentMeta {
     const out = new Map();
     for (const [id, m] of this.claude()) out.set(id, m);
     for (const [id, m] of this.codex(codexIds)) out.set(id, m);
+    try { for (const [id, m] of this.kimi()) out.set(id, m); } catch { /* format changed: no Kimi Code sessions */ }
     return out;
+  }
+
+  // Kimi Code: the sessions some process holds open, one lock file each, with their state and logs.
+  kimi() {
+    const out = new Map();
+    const home = process.env.KIMI_CODE_HOME || path.join(os.homedir(), '.kimi-code');
+    let locks = [];
+    try { locks = fs.readdirSync(path.join(home, 'locks', 'sessions')).filter((f) => f.endsWith('.lock')); } catch { /* not installed */ }
+    const used = new Set();
+    const recent = Date.now() - cfg().get('staleMinutes', 15) * 60 * 1000;
+    for (const f of locks) {
+      try {
+        const lock = JSON.parse(fs.readFileSync(path.join(home, 'locks', 'sessions', f), 'utf8'));
+        const id = f.slice(0, -'.lock'.length);
+        const dir = this.kimiDir(home, id);
+        if (!dir || !lock || !lock.pid) continue;
+        const state = JSON.parse(fs.readFileSync(path.join(dir, 'state.json'), 'utf8'));
+        const read = (agent) => {
+          const file = path.join(dir, 'agents', path.basename(agent), 'wire.jsonl');
+          // A sub-agent that ended long ago is not worth reading again.
+          const known = this.kimiLogs.get(file);
+          if (agent !== 'main' && !(known && known.turn && known.turn.status === 'inProgress') && !(fs.statSync(file).mtimeMs > recent)) return null;
+          used.add(file);
+          return this.readKimiLog(file);
+        };
+        const log = read('main');
+        if (!log || typeof state.cwd !== 'string' || !state.cwd) continue;
+        const subs = [];
+        for (const [agent, a] of Object.entries(state.agents || {})) {
+          if (agent === 'main') continue;
+          try {
+            const l = read(agent);
+            if (l) subs.push({ id: agent, role: text(a && a.labels && a.labels.profileName), log: l });
+          } catch { /* no log yet */ }
+        }
+        out.set(id, { kind: 'kimi', id, name: text(state.title).replace(/\s+/g, ' ').trim(), prompt: text(state.lastPrompt), cwd: state.cwd, pid: Number(lock.pid),
+          lockedAt: Number(lock.startedAt) || 0, updatedAt: Number(state.updatedAt) || 0, model: log.model,
+          entrypoint: lock.clientIdentity === 'kimi_code_vscode' ? 'vscode' : text(lock.clientIdentity), log, subs });
+      } catch { /* half written, or not the format we know: this session is left out */ }
+    }
+    for (const f of this.kimiLogs.keys()) if (!used.has(f)) this.kimiLogs.delete(f);
+    return out;
+  }
+
+  // ~/.kimi-code/sessions/<workspace>/<session id>
+  kimiDir(home, id) {
+    const known = this.kimiDirs.get(id);
+    if (known && fs.existsSync(known)) return known;
+    const base = path.join(home, 'sessions');
+    for (const w of fs.readdirSync(base)) {
+      const dir = path.join(base, w, id);
+      if (fs.existsSync(dir)) { this.kimiDirs.set(id, dir); return dir; }
+    }
+    return null;
+  }
+
+  readKimiLog(file) {
+    let r = this.kimiLogs.get(file);
+    if (!r) {
+      const size = fs.statSync(file).size;
+      r = { cursor: { offset: Math.max(0, size - ROLLOUT_TAIL) }, turn: null, input: '', open: new Map(), tasks: new Map(), asks: new Map(), recent: [], turnCalls: 0, compacting: false, model: '' };
+      this.kimiLogs.set(file, r);
+    }
+    for (const line of readAppended(file, r.cursor)) {
+      if (!KIMI_RECORDS.test(line)) continue;
+      try { applyKimi(r, JSON.parse(line)); } catch { /* partial first line, or a record of another shape */ }
+    }
+    return r;
   }
 
   claude() {
@@ -1280,6 +1493,10 @@ function adoptSessions(meta, events, procs, agentMeta) {
   const transcripts = new Set();
   for (const m of meta.values()) {
     if (events.sessions.has(m.id)) continue;
+    if (m.kind === 'kimi') {
+      try { const s = kimiSession(m, procs); if (s) out.push(s); } catch { /* format changed: left out */ }
+      continue;
+    }
     if (m.kind === 'claude') {
       if (!m.pid || !procs.available || !procs.byPid.has(m.pid)) continue;
       const s = blankSession(m.id, 'claude');
@@ -1813,6 +2030,7 @@ function activate(context) {
     // Claude Code: its editor.open command takes a session id and focuses an already-open panel for it.
     const attempts = s.kind === 'codex'
       ? [['chatgpt.openSidebar']]
+      : s.kind === 'kimi' ? [['kimi.openInSideBar']] // it has no command to open a given session
       : [['claude-vscode.editor.open', s.id], ['claude-vscode.editor.openLast'], ['claude-vscode.focus']];
     for (const [cmd, ...args] of attempts) {
       try { await vscode.commands.executeCommand(cmd, ...args); return; } catch { /* try the next one */ }

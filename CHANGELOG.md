@@ -1,7 +1,13 @@
 # Changelog
 
-## 0.3.5 - 2026-12-22
+## 0.4.0 - 2026-12-25
 
+- Kimi Code sessions, next to those of Claude Code and Codex: running commands
+  with their processes, background tasks, sub-agents, approvals and questions,
+  recent calls with their exit code. No hooks to install: it is read from Kimi
+  Code's own session files (`~/.kimi-code`), read-only. If their format changes,
+  what is not understood is ignored and the other agents are not affected. Its
+  plan quota is not read.
 - Status bar: `Agents: ...` is now the last item on the left, after the plan
   quota and VS Code's errors and warnings. Its text changes length all the
   time, and it moved the quota each time.

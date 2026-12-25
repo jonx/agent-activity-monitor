@@ -1,8 +1,8 @@
 {
   "name": "agent-activity-monitor",
   "displayName": "Agent Activity Monitor",
-  "description": "See what Claude Code and Codex are running right now: commands, background jobs, sub-agents and processes, per session. Also shows how much of both plans is left: for that, your Claude Code login token is sent to Anthropic's usage endpoint (one setting turns it off).",
-  "version": "0.3.5",
+  "description": "See what Claude Code, Codex and Kimi Code are running right now: commands, background jobs, sub-agents and processes, per session. Also shows how much of the Claude and Codex plans is left: for that, your Claude Code login token is sent to Anthropic's usage endpoint (one setting turns it off).",
+  "version": "0.4.0",
   "publisher": "Jkn",
   "author": {
     "name": "John Knipper",
@@ -26,6 +26,8 @@
     "claude code",
     "anthropic",
     "codex",
+    "kimi",
+    "kimi code",
     "openai",
     "agent",
     "ai agents",
@@ -310,6 +312,16 @@
           "light": "#0f8f6e",
           "highContrast": "#7fd1b2",
           "highContrastLight": "#0f8f6e"
+        }
+      },
+      {
+        "id": "agentActivity.kimi",
+        "description": "Agent Activity: a live Kimi Code session",
+        "defaults": {
+          "dark": "#e6a1cf",
+          "light": "#b0438f",
+          "highContrast": "#e6a1cf",
+          "highContrastLight": "#b0438f"
         }
       }
     ]

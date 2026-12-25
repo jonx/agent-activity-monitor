@@ -2,11 +2,11 @@
 
 **[Install from the Visual Studio Marketplace](https://marketplace.visualstudio.com/items?itemName=Jkn.agent-activity-monitor)**
 
-See what Claude Code and Codex are actually running, right now, from VS Code:
-every session of every project in one tree, the ones that wait for you on top,
-and how much of both plans is left in the status bar. Nothing depends on the
-agent cooperating: the data comes from hooks the harness fires on its own, and
-from the process table.
+See what Claude Code, Codex and Kimi Code are actually running, right now, from
+VS Code: every session of every project in one tree, the ones that wait for you
+on top, and how much of the Claude and Codex plans is left in the status bar.
+Nothing depends on the agent cooperating: the data comes from hooks the harness
+fires on its own, from the agents' session files, and from the process table.
 
 <img src="docs/screenshot.png" width="560" alt="Agent Activity Monitor in VS Code: sessions grouped by project, a running command unfolded to its processes, a sub-agent, a session waiting for a permission, one stopped on an error, and the plan quota in the status bar">
 
@@ -61,6 +61,8 @@ The screenshot shows demo sessions.
    named "Agent Activity: …". Codex does not run a hook before that, and its VS
    Code extension never asks.
 
+Kimi Code needs no hooks and no setup: its sessions are read from its own logs.
+
 Sessions started after step 2 report their calls. Without the hooks the
 extension still lists live sessions, read from their transcripts, with less
 detail: no sub-agents, and no processes attributed to a Codex session.
@@ -82,6 +84,7 @@ What **Install hooks** does:
 | VS Code | 1.151 | the package declares 1.85 as its minimum; older than 1.151 is not tested |
 | Claude Code | CLI 2.1.195, VS Code extension 2.1.284, 2.1.289, 2.1.301 and 2.1.352 | all hook events listed under [How it works](#how-it-works); `StopFailure` and `background_tasks` checked against 2.1.301; session titles and plan quota checked against 2.1.352 |
 | Codex | 0.155, 0.160 and 0.179, as bundled in the ChatGPT VS Code extension (26.917, 26.930, 26.1007, 26.1215) | hooks must be trusted first; no `PostToolUseFailure`, `PermissionDenied` or `Notification` events, so failed and refused calls are not marked; a failed turn is read from the rollout file; plan quota checked against 0.179 |
+| Kimi Code | VS Code extension 0.11.4 | read from its session logs, without hooks; sub-agents, questions and compaction are written from its source and tested on made-up logs only; a click opens its panel, not the session (it has no command for that); the CLI writes the same files but is not tested; its plan quota is not read |
 
 Other versions may work: the hooks only rely on the documented hook input
 fields. Codex before 0.154 has no hook trust step and has not been tested.
@@ -150,6 +153,12 @@ your plan quota.
      thread's rollout file (how its last turn ended, with the error if it
      failed). SQLite is read with VS Code's built-in `node:sqlite`; without it
      these details are simply missing.
+
+   - Kimi Code: `~/.kimi-code/locks/sessions/` (which sessions are open, and in
+     which process), and each open session's `state.json` (title, last prompt)
+     and `wire.jsonl` (turns, calls and results, approvals, background tasks).
+     All of its view comes from there. A record the extension does not know is
+     ignored, and a session it cannot read is left out.
 
    A session that never sent a hook event (started before the hooks were
    installed, Codex hooks not trusted yet) is listed from these files too,
@@ -233,7 +242,7 @@ Theme colors, pastel by default, overridable in `workbench.colorCustomizations`:
 `agentActivity.denied`, `agentActivity.idle`, `agentActivity.background`.
 
 A live session's icon takes the color of its agent, `agentActivity.claude`
-(orange) or `agentActivity.codex` (green); its shape gives the state. The idle
+(orange), `agentActivity.codex` (green) or `agentActivity.kimi` (pink); its shape gives the state. The idle
 and compacting icons are image files and keep their default agent colors.
 
 ## Limits
@@ -297,8 +306,9 @@ and captures its window. Nothing of your own sessions is in the picture.
 
 ## Not affiliated
 
-An independent project, not affiliated with or endorsed by Anthropic or OpenAI.
-Claude and Codex are trademarks of their owners.
+An independent project, not affiliated with or endorsed by Anthropic, OpenAI
+or Moonshot AI.
+Claude, Codex and Kimi are trademarks of their owners.
 
 ## License
 
